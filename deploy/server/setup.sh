@@ -6,11 +6,11 @@
 #   ssh -t deploy@SERVER_IP 'sudo bash /tmp/zuri-setup/setup.sh'
 #
 # The server's base (deploy user, SSH keys only, UFW, fail2ban, automatic
-# updates, swap, Node 22, Redis, Nginx, Certbot, the PostgreSQL 17 client) was
+# updates, swap, Node 22, Redis, Nginx, Certbot, the PostgreSQL client) was
 # set up by nichelle-api's setup.sh, and nothing here changes it. This adds:
 #
 #   - the `zuri` user (runs the app; no login, cannot edit its code)
-#   - PostgreSQL 17 on loopback, with the `zuri` database and role
+#   - the `zuri` database and role on the server's PostgreSQL (installed if none)
 #   - /srv/zuri-api (releases) and /etc/zuri/api.env (settings)
 #   - zuri-api under systemd, the Nginx site, a nightly backup timer
 #
@@ -39,25 +39,37 @@ usermod -aG zuri deploy   # deploy reads api.env (for migrations) through the gr
 install -m 440 "${HERE}/sudoers-zuri" /etc/sudoers.d/zuri-deploy
 visudo -cf /etc/sudoers.d/zuri-deploy
 
-# ─── 2. PostgreSQL 17 on loopback ────────────────────────────────────────────
-log "Installing PostgreSQL 17"
-# The PostgreSQL project's apt repo is already configured (nichelle's setup
-# added it for pg_dump 17).
+# ─── 2. PostgreSQL ───────────────────────────────────────────────────────────
+# The server's existing cluster is used whatever its version: it also holds other
+# apps' databases, so it is never retuned or restarted here.
+log "PostgreSQL"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y postgresql-17
-# Sized to share an 8 GB server with Nichelle: listens only on loopback.
-cat > /etc/postgresql/17/main/conf.d/zuri.conf <<'CONF'
+FRESH=0
+if ! command -v pg_lsclusters >/dev/null || ! pg_lsclusters --no-header | awk '$4 == "online"' | grep -q .; then
+  # Never add a second cluster beside one that is only stopped.
+  if command -v pg_lsclusters >/dev/null && pg_lsclusters --no-header | grep -q .; then
+    echo "PostgreSQL is installed but no cluster is online. Start it and run this again."; exit 1
+  fi
+  apt-get update -y
+  apt-get install -y postgresql
+  FRESH=1
+fi
+# The newest online cluster.
+read -r PG_VER PG_CLUSTER PG_PORT _ < <(pg_lsclusters --no-header | awk '$4 == "online"' | sort -k1,1nr | head -1)
+echo "Using PostgreSQL ${PG_VER}/${PG_CLUSTER} on port ${PG_PORT}"
+if [ "${FRESH}" = 1 ]; then
+  # Sized to share an 8 GB server: listens only on loopback.
+  cat > "/etc/postgresql/${PG_VER}/${PG_CLUSTER}/conf.d/zuri.conf" <<'CONF'
 # Managed by zuri deploy/server/setup.sh
 listen_addresses = 'localhost'
 shared_buffers = 768MB
 effective_cache_size = 2GB
 work_mem = 16MB
 maintenance_work_mem = 256MB
-max_connections = 60
 CONF
-systemctl enable postgresql
-systemctl restart postgresql
+  systemctl enable postgresql
+  systemctl restart postgresql
+fi
 
 install -d -m 750 -o root -g zuri "${ENV_DIR}"
 DB_PASSWORD_FILE="${ENV_DIR}/db-password"
@@ -67,7 +79,7 @@ if [ ! -s "${DB_PASSWORD_FILE}" ]; then
   chgrp zuri "${DB_PASSWORD_FILE}"
 fi
 DB_PASSWORD="$(cat "${DB_PASSWORD_FILE}")"
-sudo -u postgres psql -v ON_ERROR_STOP=1 -q <<SQL
+sudo -u postgres psql -p "${PG_PORT}" -v ON_ERROR_STOP=1 -q <<SQL
 DO \$\$ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'zuri') THEN
     CREATE ROLE zuri LOGIN PASSWORD '${DB_PASSWORD}';
@@ -76,8 +88,10 @@ DO \$\$ BEGIN
   END IF;
 END \$\$;
 SQL
-sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='zuri'" | grep -q 1 \
-  || sudo -u postgres createdb -O zuri zuri
+sudo -u postgres psql -p "${PG_PORT}" -tAc "SELECT 1 FROM pg_database WHERE datname='zuri'" | grep -q 1 \
+  || sudo -u postgres createdb -p "${PG_PORT}" -O zuri zuri
+# neon-copy.sh and import-from-neon.sh read the port from here.
+printf 'ZURI_DB_PORT=%s\n' "${PG_PORT}" > "${ENV_DIR}/db.env"
 
 # ─── 3. Directories and settings ─────────────────────────────────────────────
 log "Creating application directories"
@@ -86,7 +100,7 @@ if [ ! -f "${ENV_DIR}/api.env" ]; then
   # Shares Nichelle's Redis, in its own database (1), so queues never mix.
   REDIS_PASSWORD="$(cat /etc/nichelle/redis-password)"
   install -m 640 -o root -g zuri "${HERE}/api.env.example" "${ENV_DIR}/api.env"
-  sed -i -e "s|__DB_PASSWORD__|${DB_PASSWORD}|" -e "s|__REDIS_PASSWORD__|${REDIS_PASSWORD}|" "${ENV_DIR}/api.env"
+  sed -i -e "s|__DB_PASSWORD__|${DB_PASSWORD}|" -e "s|127.0.0.1:5432|127.0.0.1:${PG_PORT}|" -e "s|__REDIS_PASSWORD__|${REDIS_PASSWORD}|" "${ENV_DIR}/api.env"
   echo "Wrote ${ENV_DIR}/api.env from the template. Fill in the secrets before the first deploy."
 fi
 install -d -m 750 -o zuri -g zuri /var/backups/zuri

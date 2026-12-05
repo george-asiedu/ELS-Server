@@ -35,7 +35,7 @@ updates, swap) and installed Node 22, Redis, Nginx and Certbot. Zuri adds only:
 | App user | `zuri` (runs the app; no login; can't change its code) |
 | Services | `zuri-api` on `127.0.0.1:5060` (web only), `zuri-worker` (queues and scheduler, low priority, no port) |
 | Nginx site | `api.zuristudios.com` → `127.0.0.1:5060`, HTTPS by Certbot |
-| Database | PostgreSQL 17 on loopback, database and role `zuri` |
+| Database | The server's PostgreSQL (18 today) on loopback, database and role `zuri` |
 | Redis | Nichelle's Redis, database `1`, so queues and keys never mix |
 | Releases | `/srv/zuri-api/releases/*`, `current` symlink, 5 kept |
 | Settings | `/etc/zuri/api.env` (root:zuri, 640), never inside a release |
@@ -105,7 +105,7 @@ replacing it in one transaction (on any error Neon keeps yesterday's copy). It
 refuses to run while the app still uses that Neon database, refuses to copy an
 emptier database over a fuller one, and never fails the backup. Run it by hand:
 `sudo zuri-neon-copy`; see the result: `journalctl -u zuri-backup -n 30`. Neon
-must run PostgreSQL 17 or newer (Neon console, Settings). To turn it off, delete
+must run the server's PostgreSQL version or newer (Neon console, Settings). To turn it off, delete
 `/etc/zuri/neon.env`.
 
 If the server is lost: point `DATABASE_URL` and the migration URL at the Neon
