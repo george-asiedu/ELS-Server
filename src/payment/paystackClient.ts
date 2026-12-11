@@ -1,5 +1,6 @@
 import { env } from "../config/env.config";
 import { ApiError } from "../middleware/apiError";
+import { HttpCode } from "../models/status_codes";
 
 const PAYSTACK_BASE = "https://api.paystack.co";
 
@@ -77,6 +78,13 @@ const authHeaders = () => ({
 });
 
 const call = async <T>(path: string, init?: RequestInit): Promise<T> => {
+  if (!env.paystack.configured) {
+    throw new ApiError(
+      "Online payments are not currently available.",
+      HttpCode.SERVICE_UNAVAILABLE,
+    );
+  }
+
   const res = await fetch(`${PAYSTACK_BASE}${path}`, {
     ...init,
     headers: { ...authHeaders(), ...(init?.headers ?? {}) },

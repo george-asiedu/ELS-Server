@@ -29,6 +29,7 @@ grep -qE '^JWT_SECRET=.+' "${ENV_FILE}" || { echo "${ENV_FILE} still has empty s
 
 RELEASE="${APP_DIR}/releases/$(date -u +%Y%m%d%H%M%S)-${SHA:0:7}"
 PREVIOUS="$(readlink -f "${APP_DIR}/current" 2>/dev/null || true)"
+[ -d "${PREVIOUS}" ] || PREVIOUS=""
 
 log "Unpacking ${SHA:0:7}"
 umask 022
