@@ -19,8 +19,6 @@ const requiredVars = [
   "PLUNK_SECRET_KEY",
   "SENDER_EMAIL",
   "CLIENT_URL",
-  "PAYSTACK_SECRET_KEY",
-  "PAYSTACK_PUBLIC_KEY",
 ];
 const missing = requiredVars.filter((v) => !process.env[v]);
 
@@ -181,11 +179,15 @@ export const env = {
     | "none"
     | "lax",
   paystack: {
+    secretKey: (process.env.PAYSTACK_SECRET_KEY ?? "").trim(),
+    publicKey: (process.env.PAYSTACK_PUBLIC_KEY ?? "").trim(),
+    configured: Boolean(
+      (process.env.PAYSTACK_SECRET_KEY ?? "").trim() &&
+      (process.env.PAYSTACK_PUBLIC_KEY ?? "").trim(),
+    ),
     // Paystack's fee on a local Ghana payment, in percent. Used to add the fee
     // for customers when a business has them pay it.
     feePercent: Number(process.env.PAYSTACK_FEE_PERCENT) || 1.95,
-    secretKey: process.env.PAYSTACK_SECRET_KEY as string,
-    publicKey: process.env.PAYSTACK_PUBLIC_KEY as string,
     // Subscription plan codes (created once on Paystack). Retained for reference
     // but no longer used for billing: Paystack subscriptions can only be charged
     // to a card, and Ghana studios pay by Mobile Money, which cannot auto-recur.

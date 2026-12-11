@@ -18,6 +18,7 @@ import { isStudioBillingReference } from "../studio/studioService";
 import { StudioBillingService } from "../billing/studioBillingService";
 import { safeClientOrigin } from "../utils/helper";
 import { runAsSuperAdmin } from "../tenant/context";
+import { HttpCode } from "../models/status_codes";
 import { NotificationService } from "../notifications/notificationService";
 import { NotificationTemplate } from "../notifications/registry";
 import {
@@ -944,6 +945,12 @@ export class PaymentService extends Connection {
     rawBody: Buffer | undefined,
     signature: string | undefined,
   ) {
+    if (!env.paystack.configured) {
+      throw new ApiError(
+        "Online payments are not currently available.",
+        HttpCode.SERVICE_UNAVAILABLE,
+      );
+    }
     if (!rawBody) throw new ApiError("Invalid webhook payload", 400);
     const hash = crypto
       .createHmac("sha512", env.paystack.secretKey)

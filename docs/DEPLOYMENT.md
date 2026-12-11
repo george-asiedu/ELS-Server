@@ -55,13 +55,15 @@ Port 5060 and Postgres are never opened in UFW; Nginx is the only way in.
    and `REDIS_URL` into `/etc/zuri/api.env`.
 3. **HTTPS** (Server):
    `sudo certbot --nginx -d api.zuristudios.com --redirect -m YOU@EMAIL --agree-tos -n`
-4. **Settings** (Server): `sudoedit /etc/zuri/api.env`. Fill every empty value
-   (Paystack **live** keys, JWT secret from `openssl rand -hex 48`, AWS media
-   bucket, Plunk, `TOTP_ENCRYPTION_KEY`, `FIELD_ENCRYPTION_KEY` and
+4. **Settings** (Server): `sudoedit /etc/zuri/api.env`. Fill every required
+   empty value (JWT secret from `openssl rand -hex 48`, AWS media bucket, Plunk,
+   `TOTP_ENCRYPTION_KEY`, `FIELD_ENCRYPTION_KEY` and
    `FIELD_BLIND_INDEX_KEY` (see **Encrypted fields** below), VAPID push keys,
    Turnstile). Check:
-   `sudo grep -nE '^[A-Z_]+=$' /etc/zuri/api.env`; only `BACKUP_BUCKET` and the
-   `WHATSAPP_*` token and number id (WhatsApp is optional) may stay empty.
+   `sudo grep -nE '^[A-Z_]+=$' /etc/zuri/api.env`; `BACKUP_BUCKET`, the
+   `WHATSAPP_*` token and number id, and both `PAYSTACK_*` keys may stay empty.
+   WhatsApp is optional; leaving either Paystack key empty disables all Paystack
+   payment operations until both live keys are configured.
    Generate the VAPID keys once with `npx web-push generate-vapid-keys` and never
    regenerate them.
 5. **Backups off the server:** create a **private** S3 bucket (not the media
@@ -157,7 +159,8 @@ Then delete `~/.ssh/zuri-ci` locally. The old Docker secrets (`VPS_*`,
 release, uploads it, then `deploy/server/deploy.sh` installs dependencies,
 backs up the database (`~deploy/zuri-predeploy`, 14 kept), runs
 `prisma migrate deploy`, switches `current`, restarts and waits for
-`/health`. If the new release doesn't come up, it switches back by itself.
+`/health`. If a later release doesn't come up, it switches back to the previous
+release. The first release has no previous version to restore.
 
 ### Running it (Server, as deploy)
 
