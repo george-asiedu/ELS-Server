@@ -23,7 +23,7 @@
     "backfill:tenants": "ts-node prisma/backfillTenants.ts",
     "create:superadmin": "ts-node prisma/createSuperAdmin.ts",
     "create:plans": "ts-node prisma/createPlans.ts",
-    "encrypt:fields": "ts-node src/scripts/encryptFields.ts"
+    "encrypt:fields": "ts-node --transpile-only src/scripts/encryptFields.ts"
   },
   "resolutions": {
     "@types/express-serve-static-core": "5.1.0",
