@@ -2,9 +2,11 @@
 #
 # Keeps Neon as an off-server restore copy of the Zuri database.
 #
-# Runs after every nightly backup (zuri-backup.service → ExecStartPost) and loads the
-# newest dump from /var/backups/zuri into the Neon database in /etc/zuri/neon.env,
-# replacing what is there. If the VPS is ever lost, the data is still on Neon:
+# Runs after every nightly backup (zuri-backup.service → ExecStartPost) and loads a
+# fresh dump of the server's database into the Neon database in /etc/zuri/neon.env,
+# replacing what is there. (The nightly backups are encrypted to a key the server
+# doesn't hold, so this takes its own dump into a private temporary folder and
+# deletes it as soon as Neon has it.) If the VPS is ever lost, the data is still on Neon:
 # point DATABASE_URL back at it, or dump it onto a new server.
 #
 # Safety:
@@ -23,7 +25,6 @@ set -euo pipefail
 ENV_DIR=/etc/zuri
 APP_ENV="${ENV_DIR}/api.env"
 NEON_ENV="${ENV_DIR}/neon.env"
-DIR="${ZURI_BACKUP_DIR:-/var/backups/zuri}"
 DB="${ZURI_DB:-zuri}"
 log() { echo "neon-copy: $*"; }
 # Any unexpected error (e.g. Neon unreachable): say so, leave Neon as it is, don't fail the backup.
@@ -45,9 +46,6 @@ if [ "$(host_of "${APP_URL}")" = "$(host_of "${NEON}")" ]; then
   log "REFUSING: the app still uses ${NEON%%\?*} as its live database. Move it to this server first (setup-db.sh + import-from-neon.sh)."
   exit 0
 fi
-
-DUMP="$(ls -1t "${DIR}"/zuri-*.dump 2>/dev/null | head -1 || true)"
-[ -n "${DUMP}" ] || { log "no backup in ${DIR} yet; skipping"; exit 0; }
 
 # The newest local client tools (they must be at least the server's version that made the dump).
 BIN="$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1)"
@@ -71,9 +69,16 @@ if [ "${NEON_USERS:-0}" -gt "${LOCAL_USERS}" ]; then
   exit 0
 fi
 
-log "loading $(basename "${DUMP}") into Neon (PostgreSQL ${NEON_MAJOR})"
-LIST="$(mktemp)"
-trap 'rc=$?; rm -f "${LIST}"; [ $rc -ne 0 ] && log "stopped on an error (exit $rc); Neon left as it is"; exit 0' EXIT
+WORK="$(mktemp -d)"
+chmod 700 "${WORK}"
+trap 'rc=$?; rm -rf "${WORK}"; [ $rc -ne 0 ] && log "stopped on an error (exit $rc); Neon left as it is"; exit 0' EXIT
+LIST="${WORK}/list"
+DUMP="${WORK}/zuri.dump"
+chown postgres "${WORK}"
+sudo -u postgres "${BIN}/pg_dump" -p "${ZURI_DB_PORT:-5432}" -d "${DB}" --format=custom --no-owner --no-privileges --file="${DUMP}"
+STAMP="$(date -u +%Y-%m-%dT%H:%MZ)"
+
+log "loading the database as of ${STAMP} into Neon (PostgreSQL ${NEON_MAJOR})"
 # Leave Neon's own schema and extensions alone (Neon manages them), but make sure every
 # extension the dump uses (citext, pg_trgm…) is switched on there first.
 for ext in $("${BIN}/pg_restore" -l "${DUMP}" | awk '/ EXTENSION - /{print $NF}' | sort -u); do
@@ -82,7 +87,7 @@ for ext in $("${BIN}/pg_restore" -l "${DUMP}" | awk '/ EXTENSION - /{print $NF}'
 done
 "${BIN}/pg_restore" -l "${DUMP}" | grep -vE ' (EXTENSION|SCHEMA) - | COMMENT - EXTENSION ' > "${LIST}"
 if ! "${BIN}/pg_restore" --clean --if-exists --no-owner --no-privileges --single-transaction --exit-on-error -L "${LIST}" -d "${NEON}" "${DUMP}"; then
-  log "FAILED: Neon keeps its previous copy. The local backup ${DUMP} is fine."
+  log "FAILED: Neon keeps its previous copy. The nightly backup is not affected."
   exit 0
 fi
 
@@ -92,4 +97,4 @@ for t in users studios appointments orders; do
   b="$("${BIN}/psql" "${NEON}" -qAtc "SELECT count(*) FROM \"${t}\"")"
   [ "${a}" = "${b}" ] && log "  ${t}: ${b}" || log "  ${t}: server=${a} neon=${b}  <-- differs (rows written since the backup are expected)"
 done
-log "done: Neon is a copy as of $(basename "${DUMP}")"
+log "done: Neon is a copy as of ${STAMP}"

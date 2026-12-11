@@ -39,7 +39,7 @@ updates, swap) and installed Node 22, Redis, Nginx and Certbot. Zuri adds only:
 | Redis | Nichelle's Redis, database `1`, so queues and keys never mix |
 | Releases | `/srv/zuri-api/releases/*`, `current` symlink, 5 kept |
 | Settings | `/etc/zuri/api.env` (root:zuri, 640), never inside a release |
-| Backups | nightly at 02:30 UTC to `/var/backups/zuri` (14 days), then copied to the Neon database as an off-server restore copy, and to S3 if `BACKUP_BUCKET` is set |
+| Backups | nightly at 02:30 UTC to `/var/backups/zuri` (14 days), encrypted to the owner's age key, then copied to the Neon database as an off-server restore copy, and to S3 if `BACKUP_BUCKET` is set |
 
 Port 5060 and Postgres are never opened in UFW; Nginx is the only way in.
 
@@ -216,19 +216,53 @@ new code starts. So every migration must still work with the code before it:
 
 - **Nightly:** `zuri-backup.timer` → `/var/backups/zuri` (14 days) and
   `BACKUP_BUCKET`. Check with `journalctl -u zuri-backup`.
-- **Before each release:** `~deploy/zuri-predeploy/pre-<sha>.dump`.
+- **Before each release:** `~deploy/zuri-predeploy/pre-<sha>.dump.age`.
+- **Neon copy:** after each nightly backup, a fresh dump of the database is
+  loaded into Neon (`zuri-neon-copy`), then deleted.
 - **Contabo auto backup** of the whole server is a further fallback.
 
-To restore (this replaces the current data):
+**Backups are encrypted** with [age](https://age-encryption.org) to a public
+key, so the files on the server and on S3 can't be read without the private
+key, and the server never holds that key. A stolen server, disk snapshot or
+backup file gives nothing away.
+
+Set it up once, on **your own computer** (not the server):
 
 ```bash
-sudo systemctl stop zuri-api
-sudo -u postgres pg_restore -d zuri --clean --if-exists --no-owner --role=zuri /path/to/file.dump
-sudo systemctl start zuri-api
+age-keygen -o zuri-backup-key.txt     # prints "Public key: age1…"
+```
+
+0. On a server set up before this change, install age once:
+   `sudo apt-get install -y age` (a fresh `setup.sh` does it).
+1. Put the whole `zuri-backup-key.txt` in your password manager, then delete
+   the file. **Without it no backup can be restored.**
+2. On the server, `sudoedit /etc/zuri/api.env` and set
+   `BACKUP_AGE_RECIPIENT=age1…` (the public key).
+3. Check: `sudo systemctl start zuri-backup`, then
+   `journalctl -u zuri-backup -n 20` shows `zuri-<time>.dump.age` and no warning.
+4. Delete the old readable dumps:
+   `sudo find /var/backups/zuri /home/deploy/zuri-predeploy -name '*.dump' -delete`
+   (and the `.dump` objects under `postgres/` in the backup bucket).
+
+Without `BACKUP_AGE_RECIPIENT`, backups are still made but not encrypted, and
+the log says so.
+
+To restore (this replaces the current data), bring the private key to the
+server only for the restore, in memory, and remove it afterwards:
+
+```bash
+sudo install -m 600 /dev/null /dev/shm/zuri-key.txt
+sudoedit /dev/shm/zuri-key.txt        # paste the private key
+sudo systemctl stop zuri-api zuri-worker
+sudo age -d -i /dev/shm/zuri-key.txt /path/to/file.dump.age \
+  | sudo -u postgres pg_restore -d zuri --clean --if-exists --no-owner --role=zuri
+sudo systemctl start zuri-api zuri-worker
+sudo shred -u /dev/shm/zuri-key.txt
 ```
 
 Try a restore once after going live, into a scratch database
-(`sudo -u postgres createdb -O zuri zuri_check`) so you know it works.
+(`sudo -u postgres createdb -O zuri zuri_check`, then `-d zuri_check` above) so
+you know the key and the backups work.
 
 ## Sessions and cookies
 

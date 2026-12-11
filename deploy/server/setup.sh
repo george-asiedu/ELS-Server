@@ -12,7 +12,8 @@
 #   - the `zuri` user (runs the app; no login, cannot edit its code)
 #   - the `zuri` database and role on the server's PostgreSQL (installed if none)
 #   - /srv/zuri-api (releases) and /etc/zuri/api.env (settings)
-#   - zuri-api under systemd, the Nginx site, a nightly backup timer
+#   - zuri-api under systemd, the Nginx site, a nightly backup timer, and age
+#     (backups are encrypted to the owner's key)
 #
 # Safe to run again: each step checks before changing anything. Read
 # docs/DEPLOYMENT.md first.
@@ -104,6 +105,8 @@ if [ ! -f "${ENV_DIR}/api.env" ]; then
   echo "Wrote ${ENV_DIR}/api.env from the template. Fill in the secrets before the first deploy."
 fi
 install -d -m 750 -o zuri -g zuri /var/backups/zuri
+# Backups are encrypted with age to the owner's public key (scripts/backup.sh).
+command -v age >/dev/null || { apt-get update -y && apt-get install -y age; }
 
 # ─── 4. systemd ──────────────────────────────────────────────────────────────
 log "Installing systemd services"

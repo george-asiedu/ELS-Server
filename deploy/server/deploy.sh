@@ -50,8 +50,18 @@ export NODE_ENV=production
 
 log "Backing up the database"
 mkdir -p "${HOME}/zuri-predeploy"
-pg_dump "${DATABASE_URL}" --format=custom --no-owner --file="${HOME}/zuri-predeploy/pre-${SHA:0:7}.dump"
-ls -1t "${HOME}"/zuri-predeploy/pre-*.dump | tail -n +15 | xargs -r rm --
+# Encrypted to the owner's key, like the nightly backups (scripts/backup.sh).
+(
+  umask 077
+  if [ -n "${BACKUP_AGE_RECIPIENT:-}" ]; then
+    pg_dump "${DATABASE_URL}" --format=custom --no-owner \
+      | age --encrypt --recipient "${BACKUP_AGE_RECIPIENT}" --output "${HOME}/zuri-predeploy/pre-${SHA:0:7}.dump.age"
+  else
+    echo "WARNING: BACKUP_AGE_RECIPIENT is not set, so this backup is NOT encrypted." >&2
+    pg_dump "${DATABASE_URL}" --format=custom --no-owner --file="${HOME}/zuri-predeploy/pre-${SHA:0:7}.dump"
+  fi
+)
+ls -1t "${HOME}"/zuri-predeploy/pre-*.dump* | tail -n +15 | xargs -r rm --
 
 log "Migrating the database"
 node_modules/.bin/prisma migrate deploy
