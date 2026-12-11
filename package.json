@@ -11,7 +11,7 @@
     "migrate": "prisma migrate dev",
     "migrate:deploy": "prisma migrate deploy",
     "migrate:status": "prisma migrate status",
-    "build": "yarn generate && tsc",
+    "build": "yarn generate && tsc && node scripts/copyPrismaEngine.mjs",
     "dev": "nodemon --watch src --exec ts-node src/app.ts",
     "start": "node dist/app.js",
     "start:worker": "node dist/worker.js",
