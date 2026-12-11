@@ -146,7 +146,7 @@ ssh-keyscan -t ed25519 SERVER_IP     # the host key line, for pinning
 | Variable | `SSH_HOST` | the VPS IP |
 | Variable | `SSH_USER` | `deploy` |
 | Variable | `SSH_KNOWN_HOSTS` | the line `ssh-keyscan` printed |
-| Secret | `SSH_PRIVATE_KEY` | the contents of `~/.ssh/zuri-ci` (not `.pub`) |
+| Secret | `SSH_PRIVATE_KEY` | the unencrypted private key in `~/.ssh/zuri-ci` (not `.pub`); preserve its actual line breaks |
 
 Then delete `~/.ssh/zuri-ci` locally. The old Docker secrets (`VPS_*`,
 `GHCR_PULL_TOKEN`) are no longer used.

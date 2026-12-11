@@ -81,8 +81,12 @@ jobs:
           KNOWN: ${{ vars.SSH_KNOWN_HOSTS }}
         run: |
           install -d -m 700 ~/.ssh
-          printf '%s\n' "$KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$KEY" | tr -d '\r' > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          if ! ssh-keygen -y -f ~/.ssh/deploy_key >/dev/null 2>&1; then
+            echo "::error title=Invalid SSH_PRIVATE_KEY::Set the production secret to a valid, unencrypted private key with actual line breaks (not the .pub file)."
+            exit 1
+          fi
           printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts
           cat > ~/.ssh/config <<CONF
           Host vps
