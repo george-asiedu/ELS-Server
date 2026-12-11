@@ -6,7 +6,7 @@
  * Idempotent: re-running updates the password for an existing super admin.
  *
  *   SUPER_ADMIN_EMAIL=you@example.com SUPER_ADMIN_PASSWORD='Str0ng!pass' \
- *     npx ts-node prisma/createSuperAdmin.ts
+ *     yarn create:superadmin
  *
  * Uses the RAW Prisma client so the tenant scoping extension doesn't interfere.
  */

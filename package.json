@@ -21,7 +21,7 @@
     "format": "prettier --write .",
     "seed": "ts-node prisma/seed.ts",
     "backfill:tenants": "ts-node prisma/backfillTenants.ts",
-    "create:superadmin": "ts-node prisma/createSuperAdmin.ts",
+    "create:superadmin": "node -r ts-node/register -e \"require('./prisma/createSuperAdmin.ts')\"",
     "create:plans": "ts-node prisma/createPlans.ts",
     "encrypt:fields": "ts-node --transpile-only src/scripts/encryptFields.ts"
   },
