@@ -13,7 +13,7 @@
 // Load .env first — standalone scripts don't get env from the Prisma CLI.
 import "dotenv/config";
 import * as bcrypt from "bcrypt";
-import { PrismaClient } from "../src/generated/prisma-client/client";
+import { PrismaClient } from "../dist/generated/prisma-client/client.js";
 
 const prisma = new PrismaClient({} as never);
 
