@@ -1,4 +1,5 @@
 import { PAID_ORDER_STATUSES } from "../order/orderStatus";
+import { normalizePhone } from "../security/fieldCrypto";
 import { STUDIO_TYPES, isStudioType, parseStudioTypes } from "./studioTypes";
 import { Connection } from "../db/dbConnection";
 import { S3BucketService } from "../bucket/s3BucketService";
@@ -473,10 +474,13 @@ export class StudioService extends Connection {
     const id = this.requireStudioId(studioId);
     const [completed, clients, rating, services, studio] = await Promise.all([
       this.appointment.count({ where: { status: "COMPLETED" } }),
-      this.appointment.groupBy({
-        by: ["phone"],
-        where: { status: { in: ["COMPLETED", "CONFIRMED"] } },
-      }),
+      // Phones are encrypted, so distinct clients are counted here, not in SQL.
+      this.appointment
+        .findMany({
+          where: { status: { in: ["COMPLETED", "CONFIRMED"] } },
+          select: { phone: true },
+        })
+        .then((rows) => new Set(rows.map((r) => normalizePhone(r.phone))).size),
       this.review.aggregate({
         where: { approved: true },
         _avg: { rating: true },
@@ -490,7 +494,7 @@ export class StudioService extends Connection {
       message: "Studio stats",
       data: {
         appointmentsCompleted: completed >= 10 ? completed : null,
-        clientsServed: clients.length >= 10 ? clients.length : null,
+        clientsServed: clients >= 10 ? clients : null,
         averageRating:
           reviews >= 3 && rating._avg.rating
             ? Math.round(rating._avg.rating * 10) / 10

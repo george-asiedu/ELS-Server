@@ -131,6 +131,21 @@ export const env = {
     .map((k) => k.trim())
     .filter(Boolean),
   totpEncryptionKey: (process.env.TOTP_ENCRYPTION_KEY as string) || "",
+  // Encrypts personal fields in the database (phones, addresses, notes, payout
+  // numbers): see src/security/fieldCrypto.ts. Both keys are required in
+  // production; FIELD_BLIND_INDEX_KEY makes phone search work. Never
+  // change or lose FIELD_ENCRYPTION_KEY: to rotate, give the new key a new
+  // FIELD_ENCRYPTION_KEY_ID and move the old one to FIELD_ENCRYPTION_OLD_KEYS
+  // ("k1:base64,..."), then run scripts/encrypt-fields.ts.
+  fieldEncryption: {
+    key: (process.env.FIELD_ENCRYPTION_KEY as string) || "",
+    keyId: (process.env.FIELD_ENCRYPTION_KEY_ID ?? "k1").trim() || "k1",
+    oldKeys: (process.env.FIELD_ENCRYPTION_OLD_KEYS ?? "")
+      .split(",")
+      .map((k) => k.trim())
+      .filter(Boolean),
+    blindIndexKey: (process.env.FIELD_BLIND_INDEX_KEY as string) || "",
+  },
   // WhatsApp Cloud API (Meta). Business-started messages must use templates
   // Meta has approved; their names are configurable. Off until the token and
   // phone number id are set.

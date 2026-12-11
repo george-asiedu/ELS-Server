@@ -1,4 +1,5 @@
 import { PAID_ORDER_STATUSES } from "../order/orderStatus";
+import { phoneLookupHash } from "../security/fieldCrypto";
 import { Connection } from "../db/dbConnection";
 import { ApiError } from "../middleware/apiError";
 import { HttpCode } from "../models/status_codes";
@@ -48,7 +49,10 @@ export class UserDirectoryService extends Connection {
                   fullName: { contains: search, mode: "insensitive" as const },
                 },
               },
-              { profile: { phone: { contains: search } } },
+              // Phones are encrypted: a full number matches through its hash.
+              ...(phoneLookupHash(search)
+                ? [{ profile: { phoneHash: phoneLookupHash(search) } }]
+                : []),
             ],
           }
         : {}),

@@ -57,7 +57,9 @@ Port 5060 and Postgres are never opened in UFW; Nginx is the only way in.
    `sudo certbot --nginx -d api.zuristudios.com --redirect -m YOU@EMAIL --agree-tos -n`
 4. **Settings** (Server): `sudoedit /etc/zuri/api.env`. Fill every empty value
    (Paystack **live** keys, JWT secret from `openssl rand -hex 48`, AWS media
-   bucket, Plunk, `TOTP_ENCRYPTION_KEY`, VAPID push keys, Turnstile). Check:
+   bucket, Plunk, `TOTP_ENCRYPTION_KEY`, `FIELD_ENCRYPTION_KEY` and
+   `FIELD_BLIND_INDEX_KEY` (see **Encrypted fields** below), VAPID push keys,
+   Turnstile). Check:
    `sudo grep -nE '^[A-Z_]+=$' /etc/zuri/api.env`; only `BACKUP_BUCKET` and the
    `WHATSAPP_*` token and number id (WhatsApp is optional) may stay empty.
    Generate the VAPID keys once with `npx web-push generate-vapid-keys` and never
@@ -247,3 +249,31 @@ Signed-in sessions are `HttpOnly` cookies on the API's host, one per studio.
 `bash /srv/zuri-api/current/deploy/server/rollback.sh` on the server puts the
 previous release back (code only; the database stays, so keep migrations
 additive).
+
+## Encrypted fields
+
+Phones, delivery addresses, notes, voucher messages and payout account numbers
+are encrypted by the API before they reach Postgres (AES-256-GCM,
+`src/security/fieldEncryptionExtension.ts`). The database, its backups and the
+Neon copy hold only ciphertext for them; the API decrypts on read. Customer
+search finds a phone through `profiles.phoneHash`, a keyed hash.
+
+**Keys.** `FIELD_ENCRYPTION_KEY` and `FIELD_BLIND_INDEX_KEY` in the env file,
+each from `openssl rand -base64 32`. The API refuses to start in production
+without them. Store both in a password manager: a lost key means that data is
+gone, and every environment that shares a database must use the same keys.
+
+**Turning it on for existing data.** Once the release with the keys is live,
+take a backup, then encrypt the rows written before it:
+
+    cd /srv/zuri-api/current
+    sudo -u zuri bash -c 'set -a; . /etc/zuri/api.env; set +a; node dist/scripts/encryptFields.js --check'
+    sudo -u zuri bash -c 'set -a; . /etc/zuri/api.env; set +a; node dist/scripts/encryptFields.js'
+
+It only touches rows that still need it, so it is safe to run again.
+
+**Rotating the key.** Set the new key as `FIELD_ENCRYPTION_KEY` with a new
+`FIELD_ENCRYPTION_KEY_ID` (e.g. `k2`), move the old one to
+`FIELD_ENCRYPTION_OLD_KEYS=k1:<old key>`, deploy, then run `dist/scripts/encryptFields.js` as above.
+Once it reports nothing left, the old key can be removed. Never change
+`FIELD_BLIND_INDEX_KEY`.

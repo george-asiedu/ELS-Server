@@ -913,6 +913,9 @@ model Profile {
   fullName String?
   email    String?
   phone    String?
+  // Keyed hash of the phone (security/fieldCrypto.ts), for exact-match search:
+  // the phone itself is encrypted.
+  phoneHash String?
   avatar   String?
   location String?
 
@@ -922,6 +925,7 @@ model Profile {
   updatedAt DateTime @updatedAt
 
   @@index([studioId])
+  @@index([phoneHash])
   @@map("profiles")
 }
 
@@ -1246,7 +1250,7 @@ model Voucher {
   buyerEmail     String
   recipientName  String?
   recipientEmail String?
-  message        String?   @db.VarChar(300)
+  message        String?   // encrypted; the API keeps it to 300 characters
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
@@ -1274,7 +1278,7 @@ model CustomerNote {
   id        String   @id @default(cuid())
   studioId  String?
   userId    String
-  notes     String   @db.VarChar(2000)
+  notes     String   // encrypted; the API keeps it to 2000 characters
   updatedAt DateTime @updatedAt
 
   @@unique([studioId, userId])
@@ -1570,7 +1574,7 @@ model Order {
   voucherAmount         Float     @default(0)
   // Delivery and pickup: the customer's note for the rider, the expected time
   // the shop gives, and when the stage last changed (to spot stuck orders).
-  deliveryNote          String?   @db.VarChar(300)
+  deliveryNote          String?   // encrypted; the API keeps it to 300 characters
   // The latest "ready from" date of the pre-order items in it, if any.
   readyFrom             DateTime?
   deliveryEta           String?   @db.VarChar(60)
