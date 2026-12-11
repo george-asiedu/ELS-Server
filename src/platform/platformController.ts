@@ -1,4 +1,6 @@
 import { Request, Response } from "express";
+import { platformStorageSettings } from "../storage/storageService";
+import { parseCursorPage } from "../utils/cursorPagination";
 import {
   loadBillingConfig,
   loadSiteSettings,
@@ -11,6 +13,11 @@ import { ApiError } from "../middleware/apiError";
 import { HttpCode } from "../models/status_codes";
 import { revokeLoginSession } from "../auth/sessionService";
 import { getLoginDeviceMetadata } from "../auth/loginDevice";
+import {
+  clearSessionCookie,
+  setSessionCookie,
+  withoutToken,
+} from "../auth/sessionCookie";
 
 const platformService = new PlatformService();
 const platformAuthService = new PlatformAuthService();
@@ -30,6 +37,7 @@ export class PlatformController {
     if (req.user && req.authSessionId) {
       await revokeLoginSession(req.authSessionId, req.user.id);
     }
+    clearSessionCookie(req, res);
     return res.status(200).json({ message: "Logged out successfully" });
   };
 
@@ -46,8 +54,9 @@ export class PlatformController {
       email,
       password,
       getLoginDeviceMetadata(req),
+      req.body?.totp,
     );
-    return res.status(200).json(result);
+    return res.status(200).json(withoutToken(req, res, result));
   };
 
   public static forgotPassword = async (req: Request, res: Response) => {
@@ -73,6 +82,23 @@ export class PlatformController {
   };
 
   // ---- Studios ----------------------------------------------------------
+
+  public static directory = async (req: Request, res: Response) => {
+    return res
+      .status(200)
+      .json(
+        await platformService.getDirectory(
+          req.query.q,
+          req.query.kind,
+          parseCursorPage(req.query.cursor, req.query.limit),
+        ),
+      );
+  };
+
+  public static publicStats = async (_req: Request, res: Response) => {
+    const data = await platformService.getPublicStats();
+    return res.status(200).json({ message: "Platform stats", data });
+  };
 
   public static earnings = async (req: Request, res: Response) => {
     const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
@@ -119,13 +145,14 @@ export class PlatformController {
   // Public: what the platform pages need before anyone signs in (site
   // details, plan prices, setup fees). Nothing here is secret.
   public static publicConfig = async (_req: Request, res: Response) => {
-    const [site, billing] = await Promise.all([
+    const [site, billing, storage] = await Promise.all([
       loadSiteSettings(),
       loadBillingConfig(),
+      platformStorageSettings(),
     ]);
     return res
       .status(200)
-      .json({ message: "Platform config", data: { site, billing } });
+      .json({ message: "Platform config", data: { site, billing, storage } });
   };
 
   public static getSiteSettings = async (_req: Request, res: Response) => {
@@ -148,8 +175,15 @@ export class PlatformController {
       .json({ message: "Site settings saved", data: after });
   };
 
-  public static listStudios = async (_req: Request, res: Response) => {
-    const result = await platformService.listStudios();
+  public static listStudioOptions = async (_req: Request, res: Response) => {
+    return res.status(200).json(await platformService.listStudioOptions());
+  };
+
+  public static listStudios = async (req: Request, res: Response) => {
+    const result = await platformService.listStudios(
+      parseCursorPage(req.query.cursor, req.query.limit),
+      typeof req.query.status === "string" ? req.query.status : undefined,
+    );
     return res.status(200).json(result);
   };
 
@@ -244,7 +278,15 @@ export class PlatformController {
         ? req.query.actionPrefix
         : undefined;
     const limit = req.query.limit ? Number(req.query.limit) : undefined;
-    const result = await audit.list({ studioId, action, actionPrefix, limit });
+    const cursor =
+      typeof req.query.cursor === "string" ? req.query.cursor : undefined;
+    const result = await audit.list({
+      studioId,
+      action,
+      actionPrefix,
+      limit,
+      cursor,
+    });
     return res.status(200).json(result);
   };
 
@@ -282,6 +324,9 @@ export class PlatformController {
       targetId: id,
       studioId: id,
     });
-    return res.status(200).json(result);
+    // The studio's own session cookie, so the token never reaches page scripts.
+    const { token, ...rest } = result;
+    setSessionCookie(req, res, token.accessToken, result.studio.slug);
+    return res.status(200).json(rest);
   };
 }

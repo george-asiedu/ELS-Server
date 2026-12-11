@@ -1,5 +1,6 @@
 import { Connection } from "../db/dbConnection";
 import { ApiError } from "../middleware/apiError";
+import { DEFAULT_PAGE_SIZE } from "../utils/cursorPagination";
 import { PaystackVerifyData } from "../payment/paystackClient";
 
 export type LedgerType =
@@ -44,11 +45,14 @@ export interface PostEntry {
 export interface AttemptInput {
   reference: string;
   expectedAmount: number;
+  /** Paystack fee the customer pays on top (charged = expected + this). */
+  processingFee?: number;
   currency?: string;
   studioId?: string | null;
   paymentId?: string | null;
   orderId?: string | null;
   appointmentId?: string | null;
+  billId?: string | null;
   customerEmail?: string | null;
   customerName?: string | null;
 }
@@ -71,11 +75,13 @@ export class LedgerService extends Connection {
         ...(input.studioId ? { studioId: input.studioId } : {}),
         reference: input.reference,
         expectedAmount: input.expectedAmount,
+        processingFee: input.processingFee ?? 0,
         currency: input.currency ?? "GHS",
         status: "PENDING",
         ...(input.paymentId ? { paymentId: input.paymentId } : {}),
         ...(input.orderId ? { orderId: input.orderId } : {}),
         ...(input.appointmentId ? { appointmentId: input.appointmentId } : {}),
+        ...(input.billId ? { billId: input.billId } : {}),
         ...(input.customerEmail ? { customerEmail: input.customerEmail } : {}),
         ...(input.customerName ? { customerName: input.customerName } : {}),
       },
@@ -228,7 +234,7 @@ export class LedgerService extends Connection {
     limit?: number | undefined;
     cursor?: string | undefined;
   }) {
-    const take = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    const take = Math.min(Math.max(opts.limit ?? DEFAULT_PAGE_SIZE, 1), 200);
 
     const where: Record<string, unknown> = {};
     if (opts.studioId) where.studioId = opts.studioId;

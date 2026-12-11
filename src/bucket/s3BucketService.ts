@@ -6,6 +6,7 @@ import {
   CompleteMultipartUploadCommand,
   AbortMultipartUploadCommand,
   ListPartsCommand,
+  PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { env } from "../config/env.config";
@@ -13,6 +14,7 @@ import { ApiError } from "../middleware/apiError";
 import path from "path";
 import { v4 as uuidv4 } from "uuid";
 import { getTenantContext } from "../tenant/context";
+import { assertCanStore, forgetStorage } from "../storage/storageService";
 
 export interface SafeFile {
   originalname: string;
@@ -89,8 +91,16 @@ export class S3BucketService {
       "image/avif",
       "image/gif",
     ]);
+    // A feature request can carry a document that explains it in detail.
+    const docTypes = new Set([
+      "application/pdf",
+      "application/msword",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ]);
     const isVideo = videoTypes.has(input.contentType);
     const isImage = imageTypes.has(input.contentType);
+    const isDoc =
+      docTypes.has(input.contentType) && input.category === "requests";
     const extensionMatches: Record<string, string[]> = {
       "image/jpeg": [".jpg", ".jpeg"],
       "image/png": [".png"],
@@ -101,6 +111,10 @@ export class S3BucketService {
       "video/quicktime": [".mov"],
       "video/webm": [".webm"],
       "video/x-m4v": [".m4v"],
+      "application/pdf": [".pdf"],
+      "application/msword": [".doc"],
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        [".docx"],
     };
     if (!extensionMatches[input.contentType]?.includes(ext)) {
       throw new ApiError(
@@ -108,11 +122,19 @@ export class S3BucketService {
         400,
       );
     }
-    if (input.category === "gallery" ? !(isImage || isVideo) : !isImage) {
+    if (
+      input.category === "gallery"
+        ? !(isImage || isVideo)
+        : input.category === "requests"
+          ? !(isImage || isDoc)
+          : !isImage
+    ) {
       throw new ApiError(
         input.category === "gallery"
           ? "Unsupported gallery media type"
-          : "This media category accepts images only",
+          : input.category === "requests"
+            ? "Attach images, or a PDF or Word document"
+            : "This media category accepts images only",
         400,
       );
     }
@@ -121,7 +143,9 @@ export class S3BucketService {
         ? 2 * 1024 * 1024 * 1024
         : input.category === "studio"
           ? 4 * 1024 * 1024
-          : input.category === "profiles" || input.category === "appointments"
+          : input.category === "profiles" ||
+              input.category === "appointments" ||
+              input.category === "requests"
             ? 10 * 1024 * 1024
             : 25 * 1024 * 1024;
     if (
@@ -134,6 +158,7 @@ export class S3BucketService {
         400,
       );
     }
+    await assertCanStore(tenant.studioId, input.size);
     const key = `studios/${tenant.studioId}/${input.category}/${uuidv4()}${ext}`;
     const created = await this.s3.send(
       new CreateMultipartUploadCommand({
@@ -189,7 +214,9 @@ export class S3BucketService {
         ? 2 * 1024 * 1024 * 1024
         : category === "studio"
           ? 4 * 1024 * 1024
-          : category === "profiles" || category === "appointments"
+          : category === "profiles" ||
+              category === "appointments" ||
+              category === "requests"
             ? 10 * 1024 * 1024
             : 25 * 1024 * 1024;
     const uploadedParts = await this.s3.send(
@@ -245,6 +272,30 @@ export class S3BucketService {
         UploadId: uploadId,
       }),
     );
+  }
+
+  /** Store an image the server made in the studio's media. */
+  public async putStudioImage(
+    body: Buffer,
+    category: string,
+    contentType = "image/webp",
+  ) {
+    const studioId = getTenantContext()?.studioId;
+    if (!studioId)
+      throw new ApiError("Studio context is required for media uploads", 400);
+    await assertCanStore(studioId, body.length);
+    const key = `studios/${studioId}/${category}/${uuidv4()}.webp`;
+    forgetStorage(studioId);
+    await this.s3.send(
+      new PutObjectCommand({
+        Bucket: env.aws.s3BucketName,
+        Key: key,
+        Body: body,
+        ContentType: contentType,
+        CacheControl: "public, max-age=31536000, immutable",
+      }),
+    );
+    return this.publicUrl(key);
   }
 
   public assertOwnedMediaUrl(value: string, category: string) {

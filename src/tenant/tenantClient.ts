@@ -1,11 +1,18 @@
 import { PrismaClient } from "../generated/prisma-client/client";
 import { tenantExtension } from "./tenantExtension";
+import { fieldEncryptionExtension } from "../security/fieldEncryptionExtension";
 
 // Builds the pair of clients the app uses: `raw` is the plain PrismaClient
 // (used for lifecycle + internal re-dispatch), `db` is the tenant-scoped client
 // every service queries through.
 const build = () => {
-  const raw = new PrismaClient({} as never);
+  const base = new PrismaClient({} as never);
+  // Every query, scoped or not, encrypts personal fields on the way in and
+  // decrypts them on the way out (security/fieldEncryptionExtension.ts). The
+  // extended client has PrismaClient's API, so it keeps that type.
+  const raw = base.$extends(
+    fieldEncryptionExtension(base),
+  ) as unknown as PrismaClient;
   const db = raw.$extends(tenantExtension(raw));
   return { raw, db };
 };

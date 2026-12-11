@@ -1,3 +1,6 @@
+import { rewardBusinessReferral } from "../billing/businessReferral";
+import { parseStudioTypes } from "../studio/studioTypes";
+import jwt from "jsonwebtoken";
 import { shortId } from "../utils/shortId";
 import { studioLink } from "../utils/studioLink";
 import { Connection } from "../db/dbConnection";
@@ -5,6 +8,7 @@ import { ApiError } from "../middleware/apiError";
 import { HttpCode } from "../models/status_codes";
 import { env } from "../config/env.config";
 import { getPasswordHash } from "../utils/helper";
+import { assertStrongPassword } from "../auth/passwordPolicy";
 import { runAsSuperAdmin } from "../tenant/context";
 import { paystack } from "../payment/paystackClient";
 import { AuditService } from "../audit/auditService";
@@ -13,7 +17,7 @@ import {
   validateStudioSlug,
   commissionFor,
   setupFeeFor,
-  subscriptionSetupFor,
+  subscriptionSetupFeeFor,
   planPriceFor,
 } from "../platform/platformService";
 import {
@@ -22,21 +26,27 @@ import {
   toPesewas,
   addPeriod,
   addMonths,
+  isPlan,
+  planName,
 } from "../billing/billingPlans";
+import {
+  parseShopCategories,
+  type ShopCategory,
+} from "../billing/shopCategories";
 import { NotificationService } from "../notifications/notificationService";
 import { buildReceiptPdf } from "../notifications/receiptPdf";
 import { ghs, receiptNumber } from "../notifications/format";
 import { NotificationTemplate } from "../notifications/registry";
 import { studioCreated } from "../notifications/templates/studio";
+import { confirmEmailCode, sendEmailCode } from "../auth/emailCode";
+import { countPromoUse, promoPercent } from "../billing/studioPricing";
+import { platformBrandForPlan } from "../notifications/brand";
 import { platformBrand } from "../notifications/brand";
 
 type BillingMode = "SUBSCRIPTION" | "REVENUE_SHARE";
 
+const EMAIL_PROOF_PURPOSE = "signup-email";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-// Min 8 chars with an uppercase, lowercase, number, and special character —
-// matches the login/signup validators so a new owner can sign in right after.
-const PASSWORD_RE =
-  /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*()_+\-=[\]{};'"\\|,.<>/?]).{8,}$/;
 
 // Signup references are prefixed so the shared Paystack webhook can tell a
 // studio-billing payment apart from a booking/order payment.
@@ -53,6 +63,13 @@ export class OnboardingService extends Connection {
   private platform = new PlatformService();
   private audit = new AuditService();
   private notifications = new NotificationService();
+
+  /** Check a billing promo for the signup screen. */
+  public async checkPromo(rawCode: unknown, rawPlan: unknown) {
+    const plan: Plan = isPlan(rawPlan) ? rawPlan : "STANDARD";
+    const promo = await promoPercent(rawCode, plan);
+    return { message: "Promo applied", data: promo };
+  }
 
   public async availability(rawSlug: string) {
     let slug: string;
@@ -91,7 +108,54 @@ export class OnboardingService extends Connection {
     return { message: "Onboarding config", data: cfg };
   }
 
+  /** Email a 6-digit code. Says the same thing whether the email is in use. */
+  public async sendEmailCode(rawEmail: unknown) {
+    const email = String(rawEmail ?? "")
+      .trim()
+      .toLowerCase();
+    if (!EMAIL_RE.test(email)) {
+      throw new ApiError("A valid email is required", HttpCode.BAD_REQUEST);
+    }
+    await sendEmailCode({ key: email, to: email, brand: platformBrand });
+    return { message: "Code sent", data: { email } };
+  }
+
+  /** Check a code. A match returns a short-lived proof that start() requires. */
+  public async confirmEmailCode(rawEmail: unknown, rawCode: unknown) {
+    const email = String(rawEmail ?? "")
+      .trim()
+      .toLowerCase();
+    await confirmEmailCode(email, rawCode);
+    return {
+      message: "Email confirmed",
+      data: {
+        emailToken: jwt.sign(
+          { purpose: EMAIL_PROOF_PURPOSE, email },
+          env.JWT_SECRET,
+          { expiresIn: "1h" },
+        ),
+      },
+    };
+  }
+
+  private assertEmailProof(token: unknown, email: string) {
+    try {
+      const proof = jwt.verify(String(token ?? ""), env.JWT_SECRET) as {
+        purpose?: string;
+        email?: string;
+      };
+      if (proof.purpose === EMAIL_PROOF_PURPOSE && proof.email === email)
+        return;
+    } catch {
+      /* Falls through to the same error as a mismatch. */
+    }
+    throw new ApiError("Please confirm your email first", HttpCode.BAD_REQUEST);
+  }
+
   public async start(input: {
+    emailToken?: unknown;
+    promoCode?: unknown;
+    ref?: unknown;
     name?: unknown;
     slug?: unknown;
     ownerEmail?: unknown;
@@ -100,6 +164,9 @@ export class OnboardingService extends Connection {
     plan?: unknown;
     cadence?: unknown;
     billingMode?: unknown;
+    shopCategory?: unknown;
+    shopCategories?: unknown;
+    studioTypes?: unknown;
   }) {
     const name = String(input.name ?? "").trim();
     if (name.length < 2 || name.length > 60) {
@@ -115,16 +182,29 @@ export class OnboardingService extends Connection {
     if (!EMAIL_RE.test(ownerEmail)) {
       throw new ApiError("A valid email is required", HttpCode.BAD_REQUEST);
     }
-    const ownerPassword = String(input.ownerPassword ?? "");
-    // Enforce the SAME rules the login/signup validators use, so an owner can
-    // actually sign in afterwards with the password they set here.
-    if (!PASSWORD_RE.test(ownerPassword)) {
-      throw new ApiError(
-        "Password must be at least 8 characters and include an uppercase letter, a lowercase letter, a number, and a special character.",
-        HttpCode.BAD_REQUEST,
+    this.assertEmailProof(input.emailToken, ownerEmail);
+    // The same rule as every other password, so the owner can sign in, reset
+    // and change it later without surprises.
+    const ownerPassword = assertStrongPassword(input.ownerPassword);
+    const plan: Plan = isPlan(input.plan) ? input.plan : "STANDARD";
+    // What the shop sells: required for Zuri Stores, optional for
+    // Premium's shop, not used by booking-only Standard.
+    let shopCategories: ShopCategory[] = [];
+    if (plan !== "STANDARD") {
+      shopCategories = parseShopCategories(
+        input.shopCategories,
+        input.shopCategory,
       );
+      if (!shopCategories.length && plan === "STOREFRONT") {
+        throw new ApiError(
+          "Tell us what you'll be selling",
+          HttpCode.BAD_REQUEST,
+        );
+      }
     }
-    const plan: Plan = input.plan === "PREMIUM" ? "PREMIUM" : "STANDARD";
+    // What a studio does (booking plans): optional; the first is the main kind.
+    const studioTypes =
+      plan === "STOREFRONT" ? [] : parseStudioTypes(input.studioTypes);
     const cadence: Cadence = input.cadence === "YEARLY" ? "YEARLY" : "MONTHLY";
 
     // Revenue-share is only selectable when the super admin has enabled it;
@@ -144,26 +224,37 @@ export class OnboardingService extends Connection {
     // Amount charged now:
     //  - revenue-share: the plan's one-time activation fee (0 = provisioned
     //    immediately with no payment);
-    //  - subscription with a setup fee: the setup fee, which covers the first
-    //    `months` months in place of the first period;
-    //  - subscription without one: the first period's price.
-    const setup =
-      billingMode === "SUBSCRIPTION"
-        ? subscriptionSetupFor(plan, cadence, cfg)
-        : null;
-    const amountPesewas =
-      billingMode === "REVENUE_SHARE"
-        ? Math.round(setupFeeFor(plan, cfg) * 100)
-        : setup
-          ? Math.round(setup.fee * 100)
-          : toPesewas(planPriceFor(plan, cadence, cfg));
+    //  - subscription: the first period's price PLUS the one-time setup fee.
+    //    The next renewal is the plan's price alone.
+    const setupFee =
+      billingMode === "SUBSCRIPTION" ? subscriptionSetupFeeFor(plan, cfg) : 0;
+    const periodPesewas = toPesewas(planPriceFor(plan, cadence, cfg));
 
-    if (billingMode === "SUBSCRIPTION" && !amountPesewas) {
+    if (billingMode === "SUBSCRIPTION" && !periodPesewas) {
       throw new ApiError(
         "Billing is not configured for that plan yet. Please contact us.",
         HttpCode.BAD_GATEWAY,
       );
     }
+    // A billing promo takes its % off the plan's price. The welcome discount
+    // (set by the super admin) applies to the first period too. They don't
+    // stack: the bigger wins. Neither touches the subscription setup fee.
+    const promo = await promoPercent(input.promoCode, plan);
+    const welcomePercent =
+      billingMode === "SUBSCRIPTION" ? cfg.newStudioDiscountPercent : 0;
+    const discountedPeriodPesewas = Math.round(
+      periodPesewas *
+        (1 - Math.min(100, Math.max(promo.percent, welcomePercent)) / 100),
+    );
+    const setupPesewas = Math.round(setupFee * 100);
+    const amountPesewas =
+      billingMode === "REVENUE_SHARE"
+        ? Math.round(
+            setupFeeFor(plan, cfg) *
+              100 *
+              (1 - Math.min(100, promo.percent) / 100),
+          )
+        : discountedPeriodPesewas + setupPesewas;
 
     const reference = `${SIGNUP_PREFIX}${shortId()}`;
     const ownerPasswordHash = await getPasswordHash(ownerPassword);
@@ -179,17 +270,29 @@ export class OnboardingService extends Connection {
         plan,
         cadence,
         billingMode,
+        ...(shopCategories.length
+          ? { shopCategory: shopCategories[0]!, shopCategories }
+          : {}),
+        ...(studioTypes.length ? { studioTypes } : {}),
         reference,
+        ...(promo.code ? { promoCode: promo.code } : {}),
+        // An invite link from another business (checked when provisioning).
+        ...(typeof input.ref === "string" && /^[a-z0-9-]{2,60}$/.test(input.ref)
+          ? { referralSlug: input.ref }
+          : {}),
         status: "PENDING",
         // Recorded now, so finalize provisions exactly what was paid for even
         // if the super admin changes the fees in between.
         amountCharged: amountPesewas / 100,
-        ...(setup ? { coverageMonths: setup.months } : {}),
+        ...(billingMode === "SUBSCRIPTION"
+          ? { setupFeeCharged: setupPesewas / 100 }
+          : {}),
       },
     });
 
-    // Free revenue-share signup (no setup fee): provision right away.
-    if (billingMode === "REVENUE_SHARE" && !amountPesewas) {
+    // Nothing to pay (a revenue-share plan with no setup fee, or a 100%
+    // promo): provision right away.
+    if (!amountPesewas) {
       const done = await this.finalize(reference, { skipPaymentCheck: true });
       return {
         message: "Signup provisioned",
@@ -285,17 +388,31 @@ export class OnboardingService extends Connection {
         slug: signup.slug,
         ownerEmail: signup.ownerEmail,
         ownerPasswordHash: signup.ownerPasswordHash,
+        // Signups confirm the email with a code before paying.
+        ownerEmailVerified: true,
         ...(signup.ownerFullName
           ? { ownerFullName: signup.ownerFullName }
           : {}),
         plan,
         cadence,
         billingMode,
+        shopCategory: signup.shopCategory ?? null,
+        shopCategories: signup.shopCategories,
+        studioTypes: signup.studioTypes,
         // Revenue-share: platform takes the plan's commission per transaction and
         // there's no billing period. Subscription: 0% cut, a period is set.
         platformFeePercent: revenueShare ? commissionFor(plan, cfg) : 0,
-        // A setup fee covers its months; otherwise the first paid period.
-        // Either way the plan's normal price is due when this period ends.
+        // Welcome discount on the plan price for the first months (subscription
+        // plans only; revenue-share pays a commission instead).
+        welcomeDiscount: revenueShare
+          ? null
+          : {
+              percent: cfg.newStudioDiscountPercent,
+              months: cfg.newStudioDiscountMonths,
+            },
+        // The first paid period (the setup fee is on top of it and covers no
+        // time). Old signups that used a setup fee in place of the first
+        // period keep the months it covered.
         subscription: revenueShare
           ? { status: "revenue_share", currentPeriodEnd: null }
           : {
@@ -306,18 +423,26 @@ export class OnboardingService extends Connection {
             },
       }),
     );
+    await countPromoUse(signup.promoCode);
+    // Invited by another business: link them and reward both.
+    if (signup.referralSlug && signup.referralSlug !== signup.slug) {
+      await rewardBusinessReferral(signup.referralSlug, studio.id).catch((e) =>
+        console.warn("Business referral reward failed:", (e as Error).message),
+      );
+    }
 
     await this.studioSignup.update({
       where: { id: signup.id },
       data: { status: "PROVISIONED", studioId: studio.id },
     });
 
-    // Per-studio payment audit for the signup charge (setup fee or first period).
+    // Per-studio payment audit for the signup charge (setup fee and first period).
     const amount =
       signup.amountCharged ??
       (revenueShare
         ? setupFeeFor(plan, cfg)
         : planPriceFor(plan, cadence, cfg));
+    const setupFeePaid = revenueShare ? 0 : (signup.setupFeeCharged ?? 0);
     await this.audit.record({
       actor: { email: signup.ownerEmail, role: "customer" },
       action: "payment.signup.succeeded",
@@ -331,6 +456,7 @@ export class OnboardingService extends Connection {
         cadence,
         billingMode,
         amount,
+        ...(setupFeePaid > 0 ? { setupFee: setupFeePaid } : {}),
         ...(signup.coverageMonths
           ? { setupFeeCoversMonths: signup.coverageMonths }
           : {}),
@@ -341,12 +467,13 @@ export class OnboardingService extends Connection {
 
     try {
       const websiteUrl = studioLink(studio.slug);
-      const { subject, html } = studioCreated(platformBrand, {
+      const { subject, html } = studioCreated(platformBrandForPlan(plan), {
         ownerFirstName: signup.ownerFullName?.split(" ")[0] || "there",
         studioName: studio.name,
-        planName: plan === "PREMIUM" ? "Premium" : "Standard",
+        planName: planName(plan),
         dashboardUrl: studioLink(studio.slug, "/admin/login"),
         storefrontUrl: websiteUrl,
+        learnUrl: studioLink(studio.slug, "/admin/learn"),
       });
       // The signup charge is a real payment, so it gets a receipt like any
       // other. Revenue-share studios with no setup fee pay nothing here, and
@@ -355,14 +482,14 @@ export class OnboardingService extends Connection {
       const signupReceipt =
         amount > 0
           ? buildReceiptPdf({
-              studioName: "Zuri Studios",
+              studioName: "Zuri",
               title:
                 revenueShare || signup.coverageMonths
                   ? "Setup fee receipt"
                   : "Subscription receipt",
               receiptNumber: receiptNumber("RCP", studio.id),
               issuedAt: new Date(),
-              heading: `${plan === "PREMIUM" ? "Premium" : "Standard"} plan — ${studio.name}`,
+              heading: `${planName(plan)} plan — ${studio.name}`,
               lines: [
                 { label: "Studio", value: studio.name },
                 { label: "Account", value: signup.ownerEmail },
@@ -382,13 +509,25 @@ export class OnboardingService extends Connection {
                       },
                     ]
                   : []),
+                ...(setupFeePaid > 0
+                  ? [
+                      {
+                        label: `${cadence === "YEARLY" ? "First year" : "First month"} (${planName(plan)})`,
+                        value: ghs(amount - setupFeePaid),
+                      },
+                      {
+                        label: "One-time setup fee",
+                        value: ghs(setupFeePaid),
+                      },
+                    ]
+                  : []),
                 { label: "Amount", value: ghs(amount), strong: true },
               ],
               amountPaid: ghs(amount),
               balanceDue: null,
               reference,
               paymentMethod: "Online payment",
-              paidToEmail: env.senderEmail,
+              paidToEmail: env.platformEmail,
               status: "PAID",
             })
           : null;
@@ -467,6 +606,7 @@ export class OnboardingService extends Connection {
       cadence: studio.billingCadence,
       billingMode: studio.billingMode,
       amountPaid: signup.amountCharged ?? null,
+      setupFeePaid: subscription ? (signup.setupFeeCharged ?? null) : null,
       currency: "GHS",
       paidAt: signup.updatedAt,
       // Subscription: the setup fee covers the first period(s).

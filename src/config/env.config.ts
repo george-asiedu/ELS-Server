@@ -63,7 +63,13 @@ export const env = {
       "",
     ),
   },
+  // The address emails are sent FROM (verified with the email provider).
   senderEmail: process.env.SENDER_EMAIL as string,
+  // The address shown to people as the platform contact: support lines in
+  // emails, "paid to" on receipts, and where platform alerts fall back to.
+  // Separate from senderEmail so the From address can stay as it is.
+  platformEmail:
+    (process.env.PLATFORM_EMAIL as string)?.trim() || "zuristudios53@gmail.com",
   // Plunk transactional email (replaces SendGrid). apiUrl is overridable in case
   // the account is on a different Plunk host.
   //
@@ -83,21 +89,101 @@ export const env = {
   // run against this Redis instance and jobs are processed in the background
   // with retries. When unset, the app still works: emails send synchronously
   // inline and there's no reconciliation sweep — see src/queue/README.md.
-  redisUrl: (process.env.REDIS_URL as string) || "",
+  // Hosting dashboards (e.g. Render) keep quotes pasted from a .env file as
+  // part of the value, which breaks the connection, so strip them.
+  redisUrl: (process.env.REDIS_URL ?? "").trim().replace(/^["']|["']$/g, ""),
   // Recurring jobs (reconciliation, reminders) run from this process. On by
   // default only in production, so a laptop pointed at a shared database
   // doesn't start sending reminder emails. Set SCHEDULER_ENABLED=true|false to
   // override. Each job can also be switched off from the platform console.
+  // Which part of the app this process runs. "api" answers requests and only
+  // adds jobs to the queues; "worker" runs the queue workers and the scheduler
+  // and answers no requests; "all" (the default, for development) does both.
+  // In production they are two services so background work can never slow the API.
+  appRole: (["api", "worker"].includes(
+    (process.env.APP_ROLE ?? "").trim().toLowerCase(),
+  )
+    ? (process.env.APP_ROLE as string).trim().toLowerCase()
+    : "all") as "all" | "api" | "worker",
   schedulerEnabled:
     process.env.SCHEDULER_ENABLED !== undefined
       ? process.env.SCHEDULER_ENABLED.trim().toLowerCase() === "true"
       : (process.env.NODE_ENV ?? "").trim().toLowerCase() === "production",
   clientUrl: process.env.CLIENT_URL as string,
+  // The API's public address, for things emails must fetch (the logo).
+  apiPublicUrl: (
+    (process.env.API_PUBLIC_URL as string) || "https://api.zuristudios.com"
+  ).replace(/\/$/, ""),
+  // Encrypts authenticator-app secrets (32 random bytes, base64). Optional:
+  // without it a key is derived from JWT_SECRET. Set it in production, and
+  // never change it once set, or everyone's two-step sign-in stops working.
+  // Two-step sign-in is optional for studio admins and the super admin: they
+  // can turn it on from their security settings, but it never blocks the
+  // dashboard. Set REQUIRE_2FA_FOR_ADMINS=true to make it mandatory again.
+  require2faForAdmins:
+    (process.env.REQUIRE_2FA_FOR_ADMINS ?? "false").trim().toLowerCase() ===
+    "true",
+  // Cloudflare Turnstile (the security check on guest actions). Required in production.
+  turnstileSecret: (process.env.TURNSTILE_SECRET_KEY as string) || "",
+  // Optional extra fixed guest keys (the live key is managed in the super admin).
+  guestApiKeys: (process.env.GUEST_API_KEYS ?? "")
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean),
+  totpEncryptionKey: (process.env.TOTP_ENCRYPTION_KEY as string) || "",
+  // Encrypts personal fields in the database (phones, addresses, notes, payout
+  // numbers): see src/security/fieldCrypto.ts. Both keys are required in
+  // production; FIELD_BLIND_INDEX_KEY makes phone search work. Never
+  // change or lose FIELD_ENCRYPTION_KEY: to rotate, give the new key a new
+  // FIELD_ENCRYPTION_KEY_ID and move the old one to FIELD_ENCRYPTION_OLD_KEYS
+  // ("k1:base64,..."), then run scripts/encrypt-fields.ts.
+  fieldEncryption: {
+    key: (process.env.FIELD_ENCRYPTION_KEY as string) || "",
+    keyId: (process.env.FIELD_ENCRYPTION_KEY_ID ?? "k1").trim() || "k1",
+    oldKeys: (process.env.FIELD_ENCRYPTION_OLD_KEYS ?? "")
+      .split(",")
+      .map((k) => k.trim())
+      .filter(Boolean),
+    blindIndexKey: (process.env.FIELD_BLIND_INDEX_KEY as string) || "",
+  },
+  // WhatsApp Cloud API (Meta). Business-started messages must use templates
+  // Meta has approved; their names are configurable. Off until the token and
+  // phone number id are set.
+  whatsapp: {
+    token: (process.env.WHATSAPP_TOKEN as string) || "",
+    phoneNumberId: (process.env.WHATSAPP_PHONE_NUMBER_ID as string) || "",
+    apiVersion: (process.env.WHATSAPP_API_VERSION as string) || "v21.0",
+    language: (process.env.WHATSAPP_TEMPLATE_LANGUAGE as string) || "en",
+    templates: {
+      confirmed:
+        (process.env.WHATSAPP_TEMPLATE_CONFIRMED as string) ||
+        "booking_confirmed",
+      reminder:
+        (process.env.WHATSAPP_TEMPLATE_REMINDER as string) ||
+        "booking_reminder",
+    },
+  },
+  // Web push (VAPID). Generate once with `npx web-push generate-vapid-keys`.
+  // Without the keys, push stays off and the app says so.
+  vapid: {
+    publicKey: (process.env.VAPID_PUBLIC_KEY as string) || "",
+    privateKey: (process.env.VAPID_PRIVATE_KEY as string) || "",
+    subject:
+      (process.env.VAPID_SUBJECT as string) || "mailto:zuristudios53@gmail.com",
+  },
   // Studio slug used when a request carries no studio hint (subdomain/header).
   // Apex host of the platform, e.g. "app.example.com"; its subdomains are
   // studios and the apex itself is the super-admin surface.
   rootDomain: (process.env.ROOT_DOMAIN as string) || "",
+  // Session cookie SameSite. "lax" when the site and API share a domain; "none"
+  // only for a cross-site development setup (e.g. Vercel + Render).
+  cookieSameSite: (process.env.COOKIE_SAMESITE === "none" ? "none" : "lax") as
+    | "none"
+    | "lax",
   paystack: {
+    // Paystack's fee on a local Ghana payment, in percent. Used to add the fee
+    // for customers when a business has them pay it.
+    feePercent: Number(process.env.PAYSTACK_FEE_PERCENT) || 1.95,
     secretKey: process.env.PAYSTACK_SECRET_KEY as string,
     publicKey: process.env.PAYSTACK_PUBLIC_KEY as string,
     // Subscription plan codes (created once on Paystack). Retained for reference
@@ -123,6 +209,7 @@ export const env = {
       STANDARD_MONTHLY: Number(process.env.PLAN_STANDARD_MONTHLY) || 150,
       STANDARD_YEARLY: Number(process.env.PLAN_STANDARD_YEARLY) || 1500,
       PREMIUM_MONTHLY: Number(process.env.PLAN_PREMIUM_MONTHLY) || 350,
+      STOREFRONT_MONTHLY: Number(process.env.PLAN_STOREFRONT_MONTHLY) || 200,
       PREMIUM_YEARLY: Number(process.env.PLAN_PREMIUM_YEARLY) || 3500,
     },
   },

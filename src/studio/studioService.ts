@@ -1,40 +1,21 @@
+import { PAID_ORDER_STATUSES } from "../order/orderStatus";
+import { normalizePhone } from "../security/fieldCrypto";
+import { STUDIO_TYPES, isStudioType, parseStudioTypes } from "./studioTypes";
 import { Connection } from "../db/dbConnection";
-import { studioLink } from "../utils/studioLink";
 import { S3BucketService } from "../bucket/s3BucketService";
 import { ApiError } from "../middleware/apiError";
 import { HttpCode } from "../models/status_codes";
 import { paystack } from "../payment/paystackClient";
 import { env } from "../config/env.config";
+import { whatsappConfigured } from "../whatsapp/whatsappService";
 import { randomUUID } from "crypto";
-import { shortId } from "../utils/shortId";
 import { promises as dns } from "dns";
-import {
-  planFlags,
-  planPriceFor,
-  loadBillingConfig,
-} from "../platform/platformService";
-import { AuditService } from "../audit/auditService";
-import {
-  Plan,
-  Cadence,
-  toPesewas,
-  extendPeriod,
-  isLapsed,
-  subtractPeriod,
-} from "../billing/billingPlans";
+import { StudioBillingService } from "../billing/studioBillingService";
+import { isShopCategory, parseShopCategories } from "../billing/shopCategories";
 import {
   resolveStudioByDomain,
   forgetStudioDomain,
 } from "../tenant/studioResolver";
-import { runAsSuperAdmin } from "../tenant/context";
-import { NotificationService } from "../notifications/notificationService";
-import { NotificationTemplate } from "../notifications/registry";
-import {
-  subscriptionExpiringSoon,
-  subscriptionExpired,
-} from "../notifications/templates/subscription";
-import { platformBrand } from "../notifications/brand";
-import { ghs } from "../notifications/format";
 
 const DOMAIN_RE = /^(?!-)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/;
 const normalizeDomain = (raw: string) =>
@@ -81,6 +62,9 @@ const CONTENT_TEXT_LIMITS = {
   loyaltyText: 300,
   ctaHeading: 120,
   contactHeading: 120,
+  cancellationPolicy: 1500,
+  refundPolicy: 1500,
+  deliveryPolicy: 1500,
 } as const;
 type ContentTextField = keyof typeof CONTENT_TEXT_LIMITS;
 
@@ -134,10 +118,13 @@ const sanitizeFeatureCards = (value: unknown): FeatureCard[] | undefined => {
 export const isStudioBillingReference = (reference: string) =>
   reference.startsWith("ZURI-RENEW-") || reference.startsWith("ZURI-BILLING-");
 
-export class StudioService extends Connection {
-  private notifications = new NotificationService();
+// Kinds of studio live in studio/studioTypes.ts; website layouts here.
+// Mirrored by the frontend's lib/studioTemplates.ts.
+export { STUDIO_TYPES };
+export const SITE_TEMPLATES = ["editorial", "bold", "minimal"] as const;
 
-  private audit = new AuditService();
+export class StudioService extends Connection {
+  private billing = new StudioBillingService();
 
   constructor(private s3: S3BucketService) {
     super();
@@ -166,6 +153,11 @@ export class StudioService extends Connection {
     return {
       name: studio.name,
       slug: studio.slug,
+      // What the shop sells: picks the shop website's design.
+      shopCategory: studio.shopCategory ?? null,
+      // Everything the shop sells; the first is shopCategory.
+      shopCategories: studio.shopCategories,
+      plan: studio.plan,
       branding: {
         logoUrl: this.s3.deliveryUrl(studio.branding?.logoUrl ?? null) ?? null,
         primaryColor: studio.branding?.primaryColor ?? null,
@@ -174,6 +166,7 @@ export class StudioService extends Connection {
       },
       content: this.publicContent(studio.content),
       settings: {
+        booking: studio.settings?.booking ?? true,
         commerce: studio.settings?.commerce ?? false,
         loyalty: studio.settings?.loyalty ?? true,
         referrals: studio.settings?.referrals ?? true,
@@ -182,6 +175,10 @@ export class StudioService extends Connection {
         onlinePayments: studio.settings?.onlinePayments ?? false,
         productsInBooking: studio.settings?.productsInBooking ?? false,
         loyaltyCapPercent: studio.settings?.loyaltyCapPercent ?? 30,
+        // So checkout can show the fee before the customer pays.
+        customerPaysFee:
+          (studio.settings?.paystackFeePayer ?? "CUSTOMER") === "CUSTOMER",
+        processingFeePercent: env.paystack.feePercent,
       },
     };
   }
@@ -374,396 +371,6 @@ export class StudioService extends Connection {
   // Mobile Money, which can't be tokenized for recurring billing, so a studio
   // pays for a period up front and renews manually before it lapses.
 
-  private async ownerEmail(studioId: string): Promise<string> {
-    const studio = await this.studio.findUnique({
-      where: { id: studioId },
-      select: { ownerUserId: true },
-    });
-    const owner = studio?.ownerUserId
-      ? await this.user.findUnique({
-          where: { id: studio.ownerUserId },
-          select: { email: true },
-        })
-      : null;
-    if (!owner?.email) {
-      throw new ApiError("Studio owner email is missing", HttpCode.BAD_REQUEST);
-    }
-    return owner.email;
-  }
-
-  public async getBilling(studioId: string | null | undefined) {
-    const id = this.requireStudioId(studioId);
-    const s = await this.studio.findUnique({
-      where: { id },
-      select: {
-        plan: true,
-        billingCadence: true,
-        billingMode: true,
-        platformFeePercent: true,
-        subscriptionStatus: true,
-        currentPeriodEnd: true,
-      },
-    });
-    if (!s) throw new ApiError("Studio not found", HttpCode.NOT_FOUND);
-    // Revenue-share studios have no billing period, so they never "lapse" —
-    // the platform earns its cut per transaction instead.
-    const revenueShare = s.billingMode === "REVENUE_SHARE";
-    const lapsed = revenueShare ? false : isLapsed(s.currentPeriodEnd);
-    return {
-      message: "Billing",
-      data: {
-        plan: s.plan,
-        cadence: s.billingCadence,
-        billingMode: s.billingMode,
-        commissionPercent: revenueShare ? s.platformFeePercent : 0,
-        // Derived from the period end so the UI always reflects reality even if
-        // no webhook fired: "active" while paid, "lapsed" once the period ends.
-        subscriptionStatus: revenueShare
-          ? "revenue_share"
-          : lapsed
-            ? "lapsed"
-            : "active",
-        currentPeriodEnd: s.currentPeriodEnd,
-        lapsed,
-      },
-    };
-  }
-
-  /**
-   * Record a studio-to-platform charge (a renewal or a plan change) and hand
-   * it to Paystack. What it is for and what it costs are fixed here; applying
-   * it later uses only these stored values.
-   */
-  private async startCharge(
-    studioId: string,
-    kind: "RENEWAL" | "PLAN_CHANGE",
-    plan: Plan,
-    cadence: Cadence,
-  ) {
-    const amount = planPriceFor(plan, cadence, await loadBillingConfig());
-    const email = await this.ownerEmail(studioId);
-    const reference = `${kind === "RENEWAL" ? "ZURI-RENEW-" : "ZURI-BILLING-"}${shortId()}`;
-    await this.studioBillingCharge.create({
-      data: { reference, studioId, kind, plan, cadence, amount },
-    });
-    const init = await paystack.initialize({
-      email,
-      amountPesewas: toPesewas(amount),
-      reference,
-      // Back to the studio's own site, where its admin is signed in.
-      callbackUrl: await this.linkToStudio("/admin/billing", studioId),
-      metadata: {
-        kind: kind === "RENEWAL" ? "renewal" : "billing",
-        studioId,
-        plan,
-        cadence,
-      },
-    });
-    return {
-      reference,
-      accessCode: init.access_code,
-      publicKey: env.paystack.publicKey,
-    };
-  }
-
-  // Start a plan/cadence change: charge the new plan's price once. On success
-  // the frontend calls applyBillingChange() (the webhook applies it too).
-  public async startBillingChange(
-    studioId: string | null | undefined,
-    plan: string,
-    cadence: string,
-  ) {
-    const id = this.requireStudioId(studioId);
-    if (!["STANDARD", "PREMIUM"].includes(plan)) {
-      throw new ApiError("Invalid plan", HttpCode.BAD_REQUEST);
-    }
-    if (!["MONTHLY", "YEARLY"].includes(cadence)) {
-      throw new ApiError("Invalid cadence", HttpCode.BAD_REQUEST);
-    }
-    const studio = await this.studio.findUnique({
-      where: { id },
-      select: { plan: true, billingCadence: true, billingMode: true },
-    });
-    if (!studio) throw new ApiError("Studio not found", HttpCode.NOT_FOUND);
-    // A pay-as-you-earn studio may move to a recurring plan (this is the switch
-    // itself, so any plan/cadence is allowed). The reverse isn't offered.
-    if (
-      studio.billingMode !== "REVENUE_SHARE" &&
-      studio.plan === plan &&
-      studio.billingCadence === cadence
-    ) {
-      throw new ApiError("You're already on this plan", HttpCode.BAD_REQUEST);
-    }
-    const data = await this.startCharge(
-      id,
-      "PLAN_CHANGE",
-      plan as Plan,
-      cadence as Cadence,
-    );
-    return { message: "Plan change started", data };
-  }
-
-  // Renew the current plan for another period (manual, before/after lapse).
-  public async startRenewal(studioId: string | null | undefined) {
-    const id = this.requireStudioId(studioId);
-    const studio = await this.studio.findUnique({
-      where: { id },
-      select: { plan: true, billingCadence: true, billingMode: true },
-    });
-    if (!studio) throw new ApiError("Studio not found", HttpCode.NOT_FOUND);
-    if (studio.billingMode === "REVENUE_SHARE") {
-      throw new ApiError(
-        "Your account bills per transaction — there's nothing to renew.",
-        HttpCode.BAD_REQUEST,
-      );
-    }
-    const data = await this.startCharge(
-      id,
-      "RENEWAL",
-      studio.plan as Plan,
-      studio.billingCadence as Cadence,
-    );
-    return { message: "Renewal started", data };
-  }
-
-  // The studio admin's return from checkout. The plan and cadence come from
-  // the charge recorded at start, never from the request.
-  public async applyBillingChange(
-    studioId: string | null | undefined,
-    reference: string,
-  ) {
-    const id = this.requireStudioId(studioId);
-    await this.applyBillingCharge(reference, {
-      studioId: id,
-      kind: "PLAN_CHANGE",
-    });
-    return this.getBilling(id);
-  }
-
-  public async applyRenewal(
-    studioId: string | null | undefined,
-    reference: string,
-  ) {
-    const id = this.requireStudioId(studioId);
-    // Read the period before applying, to know where the new one starts:
-    // today if the plan had lapsed, else the old end date (renewing early
-    // adds on, it doesn't cut the remaining time short).
-    const before = await this.studio.findUnique({
-      where: { id },
-      select: { currentPeriodEnd: true },
-    });
-    const result = await this.applyBillingCharge(reference, {
-      studioId: id,
-      kind: "RENEWAL",
-    });
-    const billing = await this.getBilling(id);
-    const charge = await this.studioBillingCharge.findUnique({
-      where: { reference },
-      select: {
-        plan: true,
-        cadence: true,
-        amount: true,
-        appliedAt: true,
-      },
-    });
-    const after = await this.studio.findUnique({
-      where: { id },
-      select: { currentPeriodEnd: true },
-    });
-    const periodEnd = after?.currentPeriodEnd ?? null;
-    const wasLapsed = isLapsed(before?.currentPeriodEnd);
-    // Applied here: the start is what extendPeriod built on. Applied earlier
-    // (the webhook got there first): step back one period from the end.
-    const periodStart =
-      result === "applied"
-        ? wasLapsed
-          ? (charge?.appliedAt ?? new Date())
-          : before!.currentPeriodEnd
-        : periodEnd && charge
-          ? subtractPeriod(periodEnd, charge.cadence)
-          : null;
-    return {
-      ...billing,
-      data: {
-        ...billing.data,
-        renewal: charge
-          ? {
-              reference,
-              plan: charge.plan,
-              cadence: charge.cadence,
-              amount: charge.amount,
-              currency: "GHS",
-              paidAt: charge.appliedAt,
-              periodStart,
-              periodEnd,
-              // Only knowable when this call applied it.
-              wasLapsed: result === "applied" ? wasLapsed : null,
-            }
-          : null,
-      },
-    };
-  }
-
-  /**
-   * Apply a paid renewal or plan change, exactly once.
-   *
-   * Called from the studio admin's return from checkout, the Paystack webhook
-   * and the reconciliation sweep, so a studio that pays and closes the tab is
-   * still renewed. Before this, the plan came from the request (a Standard
-   * monthly payment could be applied as Premium yearly) and nothing stopped a
-   * paid reference being applied again and again.
-   */
-  public async applyBillingCharge(
-    reference: string,
-    expect: { studioId?: string; kind?: "RENEWAL" | "PLAN_CHANGE" } = {},
-  ): Promise<"applied" | "already_applied"> {
-    const charge = await this.studioBillingCharge.findUnique({
-      where: { reference },
-    });
-    if (
-      !charge ||
-      (expect.studioId && charge.studioId !== expect.studioId) ||
-      (expect.kind && charge.kind !== expect.kind)
-    ) {
-      throw new ApiError("Payment not found", HttpCode.NOT_FOUND);
-    }
-    if (charge.status === "APPLIED") return "already_applied";
-
-    let confirmed = false;
-    try {
-      const data = await paystack.verify(reference);
-      confirmed =
-        data.status === "success" &&
-        Number(data.amount) >= toPesewas(charge.amount);
-    } catch {
-      confirmed = false;
-    }
-    if (!confirmed) {
-      throw new ApiError("Payment not confirmed", HttpCode.BAD_REQUEST);
-    }
-
-    // Claim it: only one caller (admin return, webhook, sweep) gets past here.
-    const claimed = await this.studioBillingCharge.updateMany({
-      where: { id: charge.id, status: "PENDING" },
-      data: { status: "APPLIED", appliedAt: new Date() },
-    });
-    if (claimed.count === 0) return "already_applied";
-
-    try {
-      if (charge.kind === "RENEWAL") await this.renewFromCharge(charge);
-      else await this.changePlanFromCharge(charge);
-    } catch (error) {
-      // Nothing changed for the studio, so release the claim for a retry.
-      await this.studioBillingCharge.update({
-        where: { id: charge.id },
-        data: { status: "PENDING", appliedAt: null },
-      });
-      throw error;
-    }
-    return "applied";
-  }
-
-  private async renewFromCharge(charge: {
-    reference: string;
-    studioId: string;
-    cadence: Cadence;
-    amount: number;
-  }) {
-    const studio = await this.studio.findUnique({
-      where: { id: charge.studioId },
-      select: { currentPeriodEnd: true, status: true },
-    });
-    if (!studio) throw new ApiError("Studio not found", HttpCode.NOT_FOUND);
-    await this.studio.update({
-      where: { id: charge.studioId },
-      data: {
-        subscriptionStatus: "active",
-        currentPeriodEnd: extendPeriod(studio.currentPeriodEnd, charge.cadence),
-        ...(studio.status === "SUSPENDED" ? { status: "ACTIVE" } : {}),
-      },
-    });
-    await this.audit.record({
-      action: "payment.renewal.succeeded",
-      targetType: "Studio",
-      targetId: charge.studioId,
-      studioId: charge.studioId,
-      metadata: {
-        kind: "renewal",
-        reference: charge.reference,
-        cadence: charge.cadence,
-        amount: charge.amount,
-        currency: "GHS",
-      },
-    });
-  }
-
-  private async changePlanFromCharge(charge: {
-    reference: string;
-    studioId: string;
-    plan: Plan;
-    cadence: Cadence;
-    amount: number;
-  }) {
-    const studio = await this.studio.findUnique({
-      where: { id: charge.studioId },
-    });
-    if (!studio) throw new ApiError("Studio not found", HttpCode.NOT_FOUND);
-
-    // Leaving pay-as-you-earn: stop taking a per-transaction cut, including on
-    // the Paystack subaccount, before the studio is switched over.
-    const fromRevenueShare = studio.billingMode === "REVENUE_SHARE";
-    if (fromRevenueShare && studio.paystackSubaccountCode) {
-      try {
-        await paystack.updateSubaccount(studio.paystackSubaccountCode, {
-          percentageCharge: 0,
-        });
-      } catch (error) {
-        throw new ApiError(
-          `Payment received, but we couldn't update your payout settings (${
-            error instanceof Error ? error.message : "Paystack error"
-          }). Please contact support — you have not been charged twice.`,
-          HttpCode.BAD_GATEWAY,
-        );
-      }
-    }
-
-    // A plan change starts a fresh period from now.
-    await this.studio.update({
-      where: { id: charge.studioId },
-      data: {
-        plan: charge.plan,
-        billingCadence: charge.cadence,
-        subscriptionStatus: "active",
-        currentPeriodEnd: extendPeriod(null, charge.cadence),
-        ...(fromRevenueShare
-          ? { billingMode: "SUBSCRIPTION" as const, platformFeePercent: 0 }
-          : {}),
-      },
-    });
-    const flags = planFlags(charge.plan);
-    await this.studioSettings.upsert({
-      where: { studioId: charge.studioId },
-      update: flags,
-      create: { studioId: charge.studioId, ...flags },
-    });
-    await this.audit.record({
-      action: "payment.plan_change.succeeded",
-      targetType: "Studio",
-      targetId: charge.studioId,
-      studioId: charge.studioId,
-      metadata: {
-        kind: "plan_change",
-        reference: charge.reference,
-        plan: charge.plan,
-        cadence: charge.cadence,
-        amount: charge.amount,
-        currency: "GHS",
-      },
-    });
-  }
-
-  // ---- Admin: loyalty cap ----------------------------------------------
-
   public async getLoyalty(studioId: string | null | undefined) {
     const id = this.requireStudioId(studioId);
     const settings = await this.studioSettings.upsert({
@@ -824,8 +431,22 @@ export class StudioService extends Connection {
     return {
       ...text,
       ...images,
+      heroImages: (
+        (content as { heroImages?: string[] } | null | undefined)?.heroImages ??
+        []
+      ).map((u) => this.s3.deliveryUrl(u) ?? u),
       featureCards: content?.featureCards ?? null,
       showTestimonials: content?.showTestimonials ?? true,
+      studioType:
+        (content as { studioType?: string | null } | null | undefined)
+          ?.studioType ?? null,
+      // Every kind the studio offers; the first is studioType.
+      studioTypes:
+        (content as { studioTypes?: string[] } | null | undefined)
+          ?.studioTypes ?? [],
+      siteTemplate:
+        (content as { siteTemplate?: string | null } | null | undefined)
+          ?.siteTemplate ?? null,
     };
   }
 
@@ -836,7 +457,53 @@ export class StudioService extends Connection {
       update: {},
       create: { studioId: id },
     });
-    return { message: "Content retrieved", data: this.publicContent(content) };
+    return {
+      message: "Content retrieved",
+      data: await this.withShopCategory(id, content),
+    };
+  }
+
+  // ---- Public: the studio's numbers, for its website ---------------------
+
+  /**
+   * Real figures for the website's metrics strip. A figure is only returned
+   * once it means something (a new studio doesn't advertise "0 clients"),
+   * so the strip shows what's true and hides what isn't there yet.
+   */
+  public async getPublicStats(studioId: string | null | undefined) {
+    const id = this.requireStudioId(studioId);
+    const [completed, clients, rating, services, studio] = await Promise.all([
+      this.appointment.count({ where: { status: "COMPLETED" } }),
+      // Phones are encrypted, so distinct clients are counted here, not in SQL.
+      this.appointment
+        .findMany({
+          where: { status: { in: ["COMPLETED", "CONFIRMED"] } },
+          select: { phone: true },
+        })
+        .then((rows) => new Set(rows.map((r) => normalizePhone(r.phone))).size),
+      this.review.aggregate({
+        where: { approved: true },
+        _avg: { rating: true },
+        _count: { _all: true },
+      }),
+      this.service.count({ where: { active: true } }),
+      this.studio.findUnique({ where: { id }, select: { createdAt: true } }),
+    ]);
+    const reviews = rating._count._all;
+    return {
+      message: "Studio stats",
+      data: {
+        appointmentsCompleted: completed >= 10 ? completed : null,
+        clientsServed: clients >= 10 ? clients : null,
+        averageRating:
+          reviews >= 3 && rating._avg.rating
+            ? Math.round(rating._avg.rating * 10) / 10
+            : null,
+        reviewCount: reviews >= 3 ? reviews : null,
+        servicesOffered: services || null,
+        onZuriSince: studio?.createdAt ?? null,
+      },
+    };
   }
 
   // ---- Admin: the studio's money ----------------------------------------
@@ -870,41 +537,48 @@ export class StudioService extends Connection {
     const prevStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
     const prevEnd = new Date(now);
     prevEnd.setMonth(now.getMonth() - 1);
-    const [payments, orders] = await Promise.all([
-      this.payment.findMany({
-        where: { status: { in: ["PAID", "PARTIALLY_REFUNDED", "REFUNDED"] } },
-        select: { amount: true, refundedAmount: true, paidAt: true },
-      }),
-      this.order.findMany({
-        where: { status: { in: ["PAID", "FULFILLED"] } },
-        select: {
-          total: true,
-          refundedAmount: true,
-          paidAt: true,
-          createdAt: true,
+    // Summed in the database rather than by loading every payment and order:
+    // the same figures, without the cost growing with the business's history.
+    // Booking payments count by paidAt; orders by paidAt, else createdAt.
+    const paidPaymentStatuses = [
+      "PAID",
+      "PARTIALLY_REFUNDED",
+      "REFUNDED",
+    ] as const;
+    const paidOrder = { status: { in: [...PAID_ORDER_STATUSES] } };
+    const orderDated = (range: { gte: Date; lte?: Date }) => ({
+      OR: [{ paidAt: range }, { paidAt: null, createdAt: range }],
+    });
+    const sumPayments = (extra: object = {}) =>
+      this.payment.aggregate({
+        where: {
+          status: { in: [...paidPaymentStatuses] },
+          ...extra,
         },
-      }),
+        _sum: { amount: true, refundedAmount: true },
+      });
+    const sumOrders = (extra: object = {}) =>
+      this.order.aggregate({
+        where: { ...paidOrder, ...extra },
+        _sum: { total: true, refundedAmount: true },
+      });
+    const [pAll, pMonth, pPrev, oAll, oMonth, oPrev] = await Promise.all([
+      sumPayments(),
+      sumPayments({ paidAt: { gte: monthStart } }),
+      sumPayments({ paidAt: { gte: prevStart, lte: prevEnd } }),
+      sumOrders(),
+      sumOrders(orderDated({ gte: monthStart })),
+      sumOrders(orderDated({ gte: prevStart, lte: prevEnd })),
     ]);
-    let allTime = 0;
-    let thisMonth = 0;
-    let lastMonthSoFar = 0;
-    let refunded = 0;
-    const inPrev = (d: Date | null) =>
-      Boolean(d && d >= prevStart && d <= prevEnd);
-    for (const p of payments) {
-      const net = p.amount - (p.refundedAmount ?? 0);
-      refunded += p.refundedAmount ?? 0;
-      allTime += net;
-      if (p.paidAt && p.paidAt >= monthStart) thisMonth += net;
-      if (inPrev(p.paidAt)) lastMonthSoFar += net;
-    }
-    for (const o of orders) {
-      const net = o.total - (o.refundedAmount ?? 0);
-      refunded += o.refundedAmount ?? 0;
-      allTime += net;
-      if ((o.paidAt ?? o.createdAt) >= monthStart) thisMonth += net;
-      if (inPrev(o.paidAt ?? o.createdAt)) lastMonthSoFar += net;
-    }
+    const netP = (a: typeof pAll) =>
+      (a._sum.amount ?? 0) - (a._sum.refundedAmount ?? 0);
+    const netO = (a: typeof oAll) =>
+      (a._sum.total ?? 0) - (a._sum.refundedAmount ?? 0);
+    const allTime = netP(pAll) + netO(oAll);
+    const thisMonth = netP(pMonth) + netO(oMonth);
+    const lastMonthSoFar = netP(pPrev) + netO(oPrev);
+    const refunded =
+      (pAll._sum.refundedAmount ?? 0) + (oAll._sum.refundedAmount ?? 0);
     const r2 = (n: number) => Math.round(n * 100) / 100;
 
     // Payouts, from Paystack. Optional: the rest of the card still works if
@@ -988,6 +662,83 @@ export class StudioService extends Connection {
             : null,
       },
     };
+  }
+
+  // ---- Admin: WhatsApp messages to customers ------------------------------
+
+  public async getMessaging(studioId: string | null | undefined) {
+    const id = this.requireStudioId(studioId);
+    const settings = await this.studioSettings.findUnique({
+      where: { studioId: id },
+      select: { whatsappMessages: true },
+    });
+    return {
+      message: "Messaging settings",
+      data: {
+        // Whether the platform has WhatsApp set up at all.
+        whatsappAvailable: whatsappConfigured,
+        whatsappMessages: settings?.whatsappMessages ?? false,
+      },
+    };
+  }
+
+  public async setMessaging(
+    studioId: string | null | undefined,
+    whatsappMessages: unknown,
+  ) {
+    const id = this.requireStudioId(studioId);
+    if (typeof whatsappMessages !== "boolean")
+      throw new ApiError(
+        "Say whether to send WhatsApp messages",
+        HttpCode.BAD_REQUEST,
+      );
+    if (whatsappMessages && !whatsappConfigured)
+      throw new ApiError(
+        "WhatsApp messages aren't available yet",
+        HttpCode.BAD_REQUEST,
+      );
+    await this.studioSettings.upsert({
+      where: { studioId: id },
+      update: { whatsappMessages },
+      create: { studioId: id, whatsappMessages },
+    });
+    return this.getMessaging(id);
+  }
+
+  // ---- Admin: who pays Paystack's fee -------------------------------------
+
+  public async getFeePayer(studioId: string | null | undefined) {
+    const id = this.requireStudioId(studioId);
+    const settings = await this.studioSettings.findUnique({
+      where: { studioId: id },
+      select: { paystackFeePayer: true },
+    });
+    return {
+      message: "Fee settings",
+      data: {
+        payer: settings?.paystackFeePayer ?? "CUSTOMER",
+        feePercent: env.paystack.feePercent,
+      },
+    };
+  }
+
+  public async setFeePayer(
+    studioId: string | null | undefined,
+    payer: unknown,
+  ) {
+    const id = this.requireStudioId(studioId);
+    if (payer !== "CUSTOMER" && payer !== "BUSINESS") {
+      throw new ApiError(
+        "Choose who pays the fee: CUSTOMER or BUSINESS",
+        HttpCode.BAD_REQUEST,
+      );
+    }
+    await this.studioSettings.upsert({
+      where: { studioId: id },
+      update: { paystackFeePayer: payer },
+      create: { studioId: id, paystackFeePayer: payer },
+    });
+    return this.getFeePayer(id);
   }
 
   // ---- Admin: payout (Paystack subaccount for split settlement) ---------
@@ -1171,8 +922,14 @@ export class StudioService extends Connection {
   public async updateContent(
     studioId: string | null | undefined,
     input: Partial<Record<ContentTextField | ContentImageField, unknown>> & {
+      heroImages?: unknown;
       featureCards?: unknown;
       showTestimonials?: unknown;
+      studioType?: unknown;
+      studioTypes?: unknown;
+      siteTemplate?: unknown;
+      shopCategory?: unknown;
+      shopCategories?: unknown;
     },
   ) {
     const id = this.requireStudioId(studioId);
@@ -1180,8 +937,12 @@ export class StudioService extends Connection {
     const data: Partial<
       Record<ContentTextField | ContentImageField, string | null>
     > & {
+      heroImages?: string[];
       featureCards?: FeatureCard[];
       showTestimonials?: boolean;
+      studioType?: string | null;
+      studioTypes?: string[];
+      siteTemplate?: string | null;
     } = {};
 
     // Omitted = leave unchanged; blank = back to the default.
@@ -1212,121 +973,170 @@ export class StudioService extends Connection {
       data[field] = this.s3.assertOwnedMediaUrl(value, "studio");
     }
 
+    // Up to 5 photos for the carousel at the top; the first is the hero photo.
+    if (input.heroImages !== undefined) {
+      const list = Array.isArray(input.heroImages) ? input.heroImages : [];
+      if (list.length > 5)
+        throw new ApiError(
+          "Add up to 5 photos for the top of the page",
+          HttpCode.BAD_REQUEST,
+        );
+      const urls = list.map((u) => {
+        if (typeof u !== "string")
+          throw new ApiError(
+            "Each photo must be an image URL",
+            HttpCode.BAD_REQUEST,
+          );
+        return this.s3.assertOwnedMediaUrl(u, "studio");
+      });
+      data.heroImages = [...new Set(urls)];
+      data.heroImageUrl = urls[0] ?? null;
+    }
+
     const cards = sanitizeFeatureCards(input.featureCards);
     if (cards !== undefined) data.featureCards = cards;
 
     if (input.showTestimonials !== undefined)
       data.showTestimonials = Boolean(input.showTestimonials);
 
+    // Fixed choices; blank = back to the default.
+    const choice = (v: unknown, allowed: readonly string[], label: string) => {
+      if (v === null || v === "") return null;
+      if (typeof v !== "string" || !allowed.includes(v)) {
+        throw new ApiError(`Unknown ${label}`, HttpCode.BAD_REQUEST);
+      }
+      return v;
+    };
+    if (input.studioTypes !== undefined) {
+      // Several kinds; the first is the main one and picks the wording.
+      const list = Array.isArray(input.studioTypes) ? input.studioTypes : [];
+      if (list.some((t) => !isStudioType(t))) {
+        throw new ApiError("Unknown studio type", HttpCode.BAD_REQUEST);
+      }
+      const types = parseStudioTypes(list);
+      data.studioTypes = types;
+      data.studioType = types[0] ?? null;
+    } else if (input.studioType !== undefined) {
+      data.studioType = choice(input.studioType, STUDIO_TYPES, "studio type");
+    }
+    // What the shop sells lives on the studio itself (set at signup).
+    if (input.shopCategories !== undefined) {
+      // Several kinds; the first is the main one and picks the design.
+      const list = Array.isArray(input.shopCategories)
+        ? input.shopCategories
+        : [];
+      if (list.some((c) => !isShopCategory(c))) {
+        throw new ApiError("Unknown shop category", HttpCode.BAD_REQUEST);
+      }
+      const cats = parseShopCategories(list);
+      await this.studio.update({
+        where: { id },
+        data: { shopCategories: cats, shopCategory: cats[0] ?? null },
+      });
+    } else if (input.shopCategory !== undefined) {
+      const cat = input.shopCategory;
+      if (cat !== null && cat !== "" && !isShopCategory(cat)) {
+        throw new ApiError("Unknown shop category", HttpCode.BAD_REQUEST);
+      }
+      // A new main kind goes first; the others the shop sells are kept.
+      const current = await this.studio.findUnique({
+        where: { id },
+        select: { shopCategories: true },
+      });
+      const main = (cat as string | null) || null;
+      await this.studio.update({
+        where: { id },
+        data: {
+          shopCategory: main,
+          shopCategories: main
+            ? parseShopCategories([main, ...(current?.shopCategories ?? [])])
+            : [],
+        },
+      });
+    }
+    if (input.siteTemplate !== undefined)
+      data.siteTemplate = choice(
+        input.siteTemplate,
+        SITE_TEMPLATES,
+        "website design",
+      );
+
     const content = await this.studioContent.upsert({
       where: { studioId: id },
       update: data,
       create: { studioId: id, ...data },
     });
-    return { message: "Content updated", data: this.publicContent(content) };
+    return {
+      message: "Content updated",
+      data: await this.withShopCategory(id, content),
+    };
   }
 
-  // Background sweep (see queue/workers/billingReminderWorker.ts, run on a
-  // cron schedule): emails SUBSCRIPTION-mode studio owners as their paid
-  // period approaches or has passed. Manual-renewal billing (see
-  // billing/billingPlans.ts) never auto-charges or auto-suspends — this is
-  // purely a reminder so an owner doesn't get caught out. Runs across every
-  // studio, so it must run in the super-admin context.
-  public async checkBillingReminders() {
-    return runAsSuperAdmin(async () => {
-      const now = new Date();
-      const soonCutoff = new Date(now.getTime() + 3 * 24 * 60 * 60 * 1000);
-      const billingConfig = await loadBillingConfig();
-
-      const studios = await this.studio.findMany({
-        where: {
-          billingMode: "SUBSCRIPTION",
-          currentPeriodEnd: { lt: soonCutoff },
-        },
-        select: {
-          id: true,
-          name: true,
-          plan: true,
-          billingCadence: true,
-          currentPeriodEnd: true,
-          ownerUserId: true,
-          slug: true,
-        },
-      });
-
-      let expiringSoon = 0;
-      let expired = 0;
-      for (const studio of studios) {
-        if (!studio.ownerUserId || !studio.currentPeriodEnd) continue;
-        const owner = await this.user.findUnique({
-          where: { id: studio.ownerUserId },
-          select: { email: true },
-        });
-        if (!owner?.email) continue;
-
-        const lapsed = isLapsed(studio.currentPeriodEnd);
-        const planName = studio.plan === "PREMIUM" ? "Premium" : "Standard";
-        const periodKey = studio.currentPeriodEnd.toISOString().slice(0, 10);
-
-        try {
-          if (lapsed) {
-            const { subject, html } = subscriptionExpired(platformBrand, {
-              planName,
-              expiredOn: studio.currentPeriodEnd.toLocaleDateString("en-GB", {
-                day: "numeric",
-                month: "long",
-                year: "numeric",
-              }),
-              reactivateUrl: studioLink(studio.slug, "/admin/billing"),
-            });
-            await this.notifications.send({
-              template: NotificationTemplate.SUBSCRIPTION_EXPIRED,
-              to: owner.email,
-              subject,
-              html,
-              studioId: studio.id,
-              entityType: "Studio",
-              entityId: `${studio.id}:expired:${periodKey}`,
-            });
-            expired++;
-          } else {
-            const amountDue = ghs(
-              planPriceFor(
-                studio.plan as Plan,
-                studio.billingCadence as Cadence,
-                billingConfig,
-              ),
-            );
-            const { subject, html } = subscriptionExpiringSoon(platformBrand, {
-              planName,
-              renewsOn: studio.currentPeriodEnd.toLocaleDateString("en-GB", {
-                day: "numeric",
-                month: "long",
-                year: "numeric",
-              }),
-              amountDue,
-              manageUrl: studioLink(studio.slug, "/admin/billing"),
-            });
-            await this.notifications.send({
-              template: NotificationTemplate.SUBSCRIPTION_EXPIRING_SOON,
-              to: owner.email,
-              subject,
-              html,
-              studioId: studio.id,
-              entityType: "Studio",
-              entityId: `${studio.id}:expiring:${periodKey}`,
-            });
-            expiringSoon++;
-          }
-        } catch (error) {
-          console.error(
-            `Failed to send billing reminder for studio ${studio.id}:`,
-            error,
-          );
-        }
-      }
-
-      return { checked: studios.length, expiringSoon, expired };
+  // The admin editor shows what the shop sells next to the content.
+  private async withShopCategory(
+    id: string,
+    content: Parameters<StudioService["publicContent"]>[0],
+  ) {
+    const studio = await this.studio.findUnique({
+      where: { id },
+      select: { shopCategory: true, shopCategories: true },
     });
+    return {
+      ...this.publicContent(content),
+      shopCategory: studio?.shopCategory ?? null,
+      shopCategories: studio?.shopCategories ?? [],
+    };
+  }
+
+  // ---- Billing (lives in billing/studioBillingService) -----------------
+
+  public getBilling(studioId: string | null | undefined) {
+    return this.billing.getBilling(studioId);
+  }
+
+  public startBillingChange(
+    studioId: string | null | undefined,
+    plan: string,
+    cadence: string,
+    promoCode?: unknown,
+  ) {
+    return this.billing.startBillingChange(studioId, plan, cadence, promoCode);
+  }
+
+  public startRenewal(
+    studioId: string | null | undefined,
+    promoCode?: unknown,
+  ) {
+    return this.billing.startRenewal(studioId, promoCode);
+  }
+
+  public startExtrasPayment(studioId: string | null | undefined) {
+    return this.billing.startExtrasPayment(studioId);
+  }
+
+  public applyExtrasPayment(
+    studioId: string | null | undefined,
+    reference: string,
+  ) {
+    return this.billing.applyExtrasPayment(studioId, reference);
+  }
+
+  public applyBillingChange(
+    studioId: string | null | undefined,
+    reference: string,
+  ) {
+    return this.billing.applyBillingChange(studioId, reference);
+  }
+
+  public applyRenewal(studioId: string | null | undefined, reference: string) {
+    return this.billing.applyRenewal(studioId, reference);
+  }
+
+  public applyBillingCharge(reference: string) {
+    return this.billing.applyBillingCharge(reference);
+  }
+
+  public checkBillingReminders() {
+    return this.billing.checkBillingReminders();
   }
 }

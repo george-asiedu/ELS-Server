@@ -1,7 +1,10 @@
+import { PAID_ORDER_STATUSES } from "../order/orderStatus";
+import { phoneLookupHash } from "../security/fieldCrypto";
 import { Connection } from "../db/dbConnection";
 import { ApiError } from "../middleware/apiError";
 import { HttpCode } from "../models/status_codes";
 import { revokeLoginSessions } from "../auth/sessionService";
+import { round2 } from "../utils/money";
 
 // Customer and admin accounts, for the super admin's Users tab (every
 // studio) and a studio admin's Customers page (their own studio only: the
@@ -10,7 +13,7 @@ import { revokeLoginSessions } from "../auth/sessionService";
 // Passwords, reset tokens and session data are never selected.
 
 const MAX_PAGE_SIZE = 100;
-const ROLES = ["CUSTOMER", "ADMIN"] as const;
+const ROLES = ["CUSTOMER", "ADMIN", "STAFF"] as const;
 type ListedRole = (typeof ROLES)[number];
 
 export interface UserListQuery {
@@ -21,12 +24,10 @@ export interface UserListQuery {
   pageSize?: number | undefined;
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
-
 export class UserDirectoryService extends Connection {
   public async list(q: UserListQuery) {
     const pageSize = Math.min(
-      Math.max(Number(q.pageSize) || 20, 1),
+      Math.max(Number(q.pageSize) || 15, 1),
       MAX_PAGE_SIZE,
     );
     const page = Math.max(Number(q.page) || 1, 1);
@@ -48,7 +49,10 @@ export class UserDirectoryService extends Connection {
                   fullName: { contains: search, mode: "insensitive" as const },
                 },
               },
-              { profile: { phone: { contains: search } } },
+              // Phones are encrypted: a full number matches through its hash.
+              ...(phoneLookupHash(search)
+                ? [{ profile: { phoneHash: phoneLookupHash(search) } }]
+                : []),
             ],
           }
         : {}),
@@ -73,8 +77,13 @@ export class UserDirectoryService extends Connection {
     ]);
 
     const ids = users.map((u) => u.id);
-    const [bookings, spend, studios] = await Promise.all([
+    const [bookings, orderCounts, spend, studios] = await Promise.all([
       this.appointment.groupBy({
+        by: ["userId"],
+        where: { userId: { in: ids } },
+        _count: { _all: true },
+      }),
+      this.order.groupBy({
         by: ["userId"],
         where: { userId: { in: ids } },
         _count: { _all: true },
@@ -94,6 +103,7 @@ export class UserDirectoryService extends Connection {
       }),
     ]);
     const bookingsBy = new Map(bookings.map((b) => [b.userId, b._count._all]));
+    const ordersBy = new Map(orderCounts.map((o) => [o.userId, o._count._all]));
     const studioBy = new Map(studios.map((s) => [s.id, s]));
 
     return {
@@ -111,6 +121,7 @@ export class UserDirectoryService extends Connection {
             : null,
           isOwner: Boolean(studio && studio.ownerUserId === u.id),
           bookings: bookingsBy.get(u.id) ?? 0,
+          orders: ordersBy.get(u.id) ?? 0,
           totalSpent: spend.get(u.id) ?? 0,
           createdAt: u.createdAt,
         };
@@ -181,9 +192,43 @@ export class UserDirectoryService extends Connection {
         }),
       ]);
 
+    // The business's own view: favourite service, last visit, missed
+    // bookings, and its private notes (not for platform accounts).
+    const [favourite, lastVisit, noShows, note] = await Promise.all([
+      this.appointment.groupBy({
+        by: ["serviceId"],
+        where: { userId: id, status: { in: ["CONFIRMED", "COMPLETED"] } },
+        _count: { _all: true },
+        orderBy: { _count: { serviceId: "desc" } },
+        take: 1,
+      }),
+      this.appointment.findFirst({
+        where: { userId: id, status: "COMPLETED" },
+        orderBy: { appointmentDate: "desc" },
+        select: { appointmentDate: true },
+      }),
+      this.appointment.count({ where: { userId: id, status: "NO_SHOW" } }),
+      user.studioId
+        ? this.customerNote.findFirst({
+            where: { userId: id },
+            select: { notes: true },
+          })
+        : null,
+    ]);
+    const favouriteService = favourite[0]
+      ? await this.service.findUnique({
+          where: { id: favourite[0].serviceId },
+          select: { name: true },
+        })
+      : null;
+
     return {
       message: "User",
       data: {
+        favouriteService: favouriteService?.name ?? null,
+        lastVisit: lastVisit?.appointmentDate ?? null,
+        noShows,
+        notes: note?.notes ?? "",
         id: user.id,
         email: user.email,
         role: user.role,
@@ -221,6 +266,26 @@ export class UserDirectoryService extends Connection {
         })),
       },
     };
+  }
+
+  /** A business's private notes about a customer. */
+  public async saveNotes(id: string, notes: unknown) {
+    const user = await this.user.findFirst({
+      where: { id },
+      select: { id: true },
+    });
+    if (!user) throw new ApiError("User not found", HttpCode.NOT_FOUND);
+    const text = typeof notes === "string" ? notes.trim().slice(0, 2000) : "";
+    const existing = await this.customerNote.findFirst({
+      where: { userId: id },
+    });
+    if (existing)
+      await this.customerNote.update({
+        where: { id: existing.id },
+        data: { notes: text },
+      });
+    else await this.customerNote.create({ data: { userId: id, notes: text } });
+    return { message: "Notes saved", data: { notes: text } };
   }
 
   /** Super admin only: name, phone, location and email. */
@@ -334,7 +399,10 @@ export class UserDirectoryService extends Connection {
         },
       }),
       this.order.findMany({
-        where: { userId: { in: ids }, status: { in: ["PAID", "FULFILLED"] } },
+        where: {
+          userId: { in: ids },
+          status: { in: [...PAID_ORDER_STATUSES] },
+        },
         select: { userId: true, total: true, refundedAmount: true },
       }),
     ]);

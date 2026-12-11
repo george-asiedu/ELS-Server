@@ -1,6 +1,19 @@
+import { PAID_ORDER_STATUSES } from "../order/orderStatus";
+import {
+  CursorPage,
+  cursorPageArgs,
+  cursorPageResult,
+} from "../utils/cursorPagination";
+import { S3BucketService } from "../bucket/s3BucketService";
+import { studioPriceFor } from "../billing/studioPricing";
 import { Connection } from "../db/dbConnection";
 import { ApiError } from "../middleware/apiError";
-import { isLapsed } from "../billing/billingPlans";
+import {
+  isLapsed,
+  byPlan,
+  addMonths,
+  type Plan,
+} from "../billing/billingPlans";
 import { HttpCode } from "../models/status_codes";
 import { getPasswordHash } from "../utils/helper";
 import { toWhatsappNumber, WHATSAPP_NUMBER_HINT } from "../utils/whatsapp";
@@ -18,7 +31,9 @@ import { env } from "../config/env.config";
 import { createTenantClient } from "../tenant/tenantClient";
 import { randomBytes, createHash } from "crypto";
 import { passwordResetRequested } from "../notifications/templates/auth";
+import { platformBrandForPlan } from "../notifications/brand";
 import { AuditService } from "../audit/auditService";
+import { PlatformEarningsService } from "./platformEarningsService";
 
 // Slugs that can never belong to a studio: they collide with platform routes,
 // reserved subdomains, or the super-admin surface.
@@ -60,17 +75,17 @@ export const validateStudioSlug = (raw: string): string => {
   return slug;
 };
 
-type Plan = "STANDARD" | "PREMIUM";
-
-// Feature flags a plan unlocks. Booking is always on; Premium adds the shop.
+// Feature flags a plan unlocks. Standard: booking. Premium: booking and the
+// shop. Storefront: the shop alone (no booking, gallery or add-ons).
 export const planFlags = (plan: Plan) => ({
-  commerce: plan === "PREMIUM",
+  booking: plan !== "STOREFRONT",
+  commerce: plan !== "STANDARD",
   productsInBooking: plan === "PREMIUM",
-  onlinePayments: true, // online booking payments are in both plans
+  onlinePayments: true,
   loyalty: true,
   referrals: true,
   reviews: true,
-  gallery: true,
+  gallery: plan !== "STOREFRONT",
 });
 
 export interface BillingConfig {
@@ -80,10 +95,13 @@ export interface BillingConfig {
   // One-time activation fee for REVENUE_SHARE studios (covers no period).
   setupFeeStandard: number;
   setupFeePremium: number;
-  // Subscription setup fee: charged at signup in place of the first period's
-  // price and covering the first setupFeeMonths* months. 0 = no setup fee.
+  setupFeeStorefront: number;
+  commissionStorefrontPercent: number;
+  // Subscription setup fee: a one-time fee added to the first period's price at
+  // signup. 0 = no setup fee. (setupFeeMonths* below are no longer used.)
   subscriptionSetupFeeStandard: number;
   subscriptionSetupFeePremium: number;
+  subscriptionSetupFeeStorefront: number;
   setupFeeMonthsMonthly: number;
   setupFeeMonthsYearly: number;
   // Plan prices (GHS) actually charged: the super admin's value, or the
@@ -92,6 +110,14 @@ export interface BillingConfig {
   priceStandardYearly: number;
   pricePremiumMonthly: number;
   pricePremiumYearly: number;
+  priceStorefrontMonthly: number;
+  priceStorefrontYearly: number;
+  // Welcome discount for new subscription signups: % off the plan price for
+  // the first N months. 0% = off.
+  newStudioDiscountPercent: number;
+  newStudioDiscountMonths: number;
+  // Added to a renewal that brings a suspended account back (GHS, 0 = none).
+  reactivationFee: number;
 }
 
 type PlatformConfigRow = Omit<
@@ -100,11 +126,15 @@ type PlatformConfigRow = Omit<
   | "priceStandardYearly"
   | "pricePremiumMonthly"
   | "pricePremiumYearly"
+  | "priceStorefrontMonthly"
+  | "priceStorefrontYearly"
 > & {
   priceStandardMonthly: number | null;
   priceStandardYearly: number | null;
   pricePremiumMonthly: number | null;
   pricePremiumYearly: number | null;
+  priceStorefrontMonthly: number | null;
+  priceStorefrontYearly: number | null;
 };
 
 // A yearly plan costs this many months of the monthly price: two months free,
@@ -120,20 +150,30 @@ const toBillingConfig = (row: PlatformConfigRow): BillingConfig => {
     row.priceStandardMonthly ?? env.paystack.prices.STANDARD_MONTHLY;
   const premiumMonthly =
     row.pricePremiumMonthly ?? env.paystack.prices.PREMIUM_MONTHLY;
+  const storefrontMonthly =
+    row.priceStorefrontMonthly ?? env.paystack.prices.STOREFRONT_MONTHLY;
   return {
     revenueShareEnabled: row.revenueShareEnabled,
     commissionStandardPercent: row.commissionStandardPercent,
     commissionPremiumPercent: row.commissionPremiumPercent,
     setupFeeStandard: row.setupFeeStandard,
     setupFeePremium: row.setupFeePremium,
+    setupFeeStorefront: row.setupFeeStorefront,
+    commissionStorefrontPercent: row.commissionStorefrontPercent,
     subscriptionSetupFeeStandard: row.subscriptionSetupFeeStandard,
     subscriptionSetupFeePremium: row.subscriptionSetupFeePremium,
+    subscriptionSetupFeeStorefront: row.subscriptionSetupFeeStorefront,
     setupFeeMonthsMonthly: row.setupFeeMonthsMonthly,
     setupFeeMonthsYearly: row.setupFeeMonthsYearly,
     priceStandardMonthly: standardMonthly,
     priceStandardYearly: yearlyFrom(standardMonthly),
     pricePremiumMonthly: premiumMonthly,
     pricePremiumYearly: yearlyFrom(premiumMonthly),
+    priceStorefrontMonthly: storefrontMonthly,
+    priceStorefrontYearly: yearlyFrom(storefrontMonthly),
+    newStudioDiscountPercent: row.newStudioDiscountPercent,
+    newStudioDiscountMonths: row.newStudioDiscountMonths,
+    reactivationFee: row.reactivationFee,
   };
 };
 
@@ -231,50 +271,50 @@ export const planPriceFor = (
   plan: Plan,
   cadence: "MONTHLY" | "YEARLY",
   cfg: BillingConfig,
-): number =>
-  plan === "PREMIUM"
-    ? cadence === "YEARLY"
-      ? cfg.pricePremiumYearly
-      : cfg.pricePremiumMonthly
-    : cadence === "YEARLY"
-      ? cfg.priceStandardYearly
-      : cfg.priceStandardMonthly;
+): number => {
+  const yearly = cadence === "YEARLY";
+  return byPlan(plan, {
+    STANDARD: yearly ? cfg.priceStandardYearly : cfg.priceStandardMonthly,
+    PREMIUM: yearly ? cfg.pricePremiumYearly : cfg.pricePremiumMonthly,
+    STOREFRONT: yearly ? cfg.priceStorefrontYearly : cfg.priceStorefrontMonthly,
+  });
+};
 
 /**
- * The subscription setup fee for a plan and cadence, and how many months it
- * covers, or null when the plan has no setup fee (the studio then pays the
- * first period's price as usual).
+ * The one-time setup fee (GHS) for a subscription plan, ADDED to the first
+ * period's price at signup. 0 when the plan has none. The next renewal is the
+ * plan's price alone.
  */
-export const subscriptionSetupFor = (
+export const subscriptionSetupFeeFor = (
   plan: Plan,
-  cadence: "MONTHLY" | "YEARLY",
   cfg: BillingConfig,
-): { fee: number; months: number } | null => {
-  const fee =
-    plan === "PREMIUM"
-      ? cfg.subscriptionSetupFeePremium
-      : cfg.subscriptionSetupFeeStandard;
-  if (!(fee > 0)) return null;
-  return {
-    fee,
-    months:
-      cadence === "YEARLY"
-        ? cfg.setupFeeMonthsYearly
-        : cfg.setupFeeMonthsMonthly,
-  };
+): number => {
+  const fee = byPlan(plan, {
+    STANDARD: cfg.subscriptionSetupFeeStandard,
+    PREMIUM: cfg.subscriptionSetupFeePremium,
+    STOREFRONT: cfg.subscriptionSetupFeeStorefront,
+  });
+  return fee > 0 ? fee : 0;
 };
 
 // Commission % the platform takes per transaction for a plan (REVENUE_SHARE).
 export const commissionFor = (plan: Plan, cfg: BillingConfig): number =>
-  plan === "PREMIUM"
-    ? cfg.commissionPremiumPercent
-    : cfg.commissionStandardPercent;
+  byPlan(plan, {
+    STANDARD: cfg.commissionStandardPercent,
+    PREMIUM: cfg.commissionPremiumPercent,
+    STOREFRONT: cfg.commissionStorefrontPercent,
+  });
 
 // One-time setup fee (GHS) charged at signup for a plan (REVENUE_SHARE).
 export const setupFeeFor = (plan: Plan, cfg: BillingConfig): number =>
-  plan === "PREMIUM" ? cfg.setupFeePremium : cfg.setupFeeStandard;
+  byPlan(plan, {
+    STANDARD: cfg.setupFeeStandard,
+    PREMIUM: cfg.setupFeePremium,
+    STOREFRONT: cfg.setupFeeStorefront,
+  });
 
 export interface StudioSettingsInput {
+  booking?: boolean;
   commerce?: boolean;
   loyalty?: boolean;
   referrals?: boolean;
@@ -300,11 +340,18 @@ export interface ProvisionCoreInput {
   slug: string; // already validated + normalized
   ownerEmail: string; // already normalized
   ownerPasswordHash: string;
+  ownerEmailVerified?: boolean;
   ownerFullName?: string;
   customDomain?: string;
   plan: Plan;
   cadence?: "MONTHLY" | "YEARLY";
   billingMode?: "SUBSCRIPTION" | "REVENUE_SHARE";
+  // What a shop sells (picks its website template). Null for booking-only.
+  shopCategory?: string | null;
+  // Everything it sells; the first is shopCategory.
+  shopCategories?: string[];
+  // Kinds of studio it is; the first picks the website's wording.
+  studioTypes?: string[];
   // Platform's per-transaction cut (subaccount percentage_charge). Set for
   // REVENUE_SHARE studios from the plan's configured commission; 0 otherwise.
   platformFeePercent?: number;
@@ -315,6 +362,8 @@ export interface ProvisionCoreInput {
     currentPeriodEnd?: Date | null;
   };
   settingsOverride?: StudioSettingsInput;
+  // Welcome discount: % off for the first `months` months from now.
+  welcomeDiscount?: { percent: number; months: number } | null;
 }
 
 type StudioStatus = "ACTIVE" | "SUSPENDED" | "TRIAL";
@@ -328,6 +377,8 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
  */
 export class PlatformService extends Connection {
   private notifications = new NotificationService();
+
+  private earnings = new PlatformEarningsService();
 
   // ---- Platform billing config (singleton) ------------------------------
 
@@ -368,6 +419,10 @@ export class PlatformService extends Connection {
       input.pricePremiumMonthly,
       current.pricePremiumMonthly,
     );
+    const storefrontMonthly = positive(
+      input.priceStorefrontMonthly,
+      current.priceStorefrontMonthly,
+    );
     const row = await this.platformConfig.update({
       where: { id },
       data: {
@@ -388,6 +443,18 @@ export class PlatformService extends Connection {
           current.setupFeeStandard,
         ),
         setupFeePremium: nonNeg(input.setupFeePremium, current.setupFeePremium),
+        setupFeeStorefront: nonNeg(
+          input.setupFeeStorefront,
+          current.setupFeeStorefront,
+        ),
+        commissionStorefrontPercent: clampPct(
+          input.commissionStorefrontPercent,
+          current.commissionStorefrontPercent,
+        ),
+        subscriptionSetupFeeStorefront: nonNeg(
+          input.subscriptionSetupFeeStorefront,
+          current.subscriptionSetupFeeStorefront,
+        ),
         subscriptionSetupFeeStandard: nonNeg(
           input.subscriptionSetupFeeStandard,
           current.subscriptionSetupFeeStandard,
@@ -410,6 +477,17 @@ export class PlatformService extends Connection {
         priceStandardYearly: yearlyFrom(standardMonthly),
         pricePremiumMonthly: premiumMonthly,
         pricePremiumYearly: yearlyFrom(premiumMonthly),
+        priceStorefrontMonthly: storefrontMonthly,
+        priceStorefrontYearly: yearlyFrom(storefrontMonthly),
+        newStudioDiscountPercent: clampPct(
+          input.newStudioDiscountPercent,
+          current.newStudioDiscountPercent,
+        ),
+        newStudioDiscountMonths: months(
+          input.newStudioDiscountMonths,
+          current.newStudioDiscountMonths,
+        ),
+        reactivationFee: nonNeg(input.reactivationFee, current.reactivationFee),
       },
     });
     return { message: "Billing config updated", data: toBillingConfig(row) };
@@ -417,11 +495,33 @@ export class PlatformService extends Connection {
 
   // ---- Listing / detail -------------------------------------------------
 
-  public async listStudios() {
-    const studios = await this.studio.findMany({
-      orderBy: { createdAt: "desc" },
-      include: { settings: true },
+  /**
+   * Every studio's id, name and address, for filter menus. Cheap on purpose:
+   * the full listStudios() adds up every studio's payments and earnings, which
+   * menus that only show names should not pay for on every page load.
+   */
+  public async listStudioOptions() {
+    return this.studio.findMany({
+      select: { id: true, name: true, slug: true },
+      orderBy: { name: "asc" },
     });
+  }
+
+  /**
+   * One page of studios for the super admin's table, newest first, optionally
+   * of one status. Counts are only worked out for the studios on this page.
+   */
+  public async listStudios(page: CursorPage, status?: string) {
+    const rows = await this.studio.findMany({
+      ...(status === "ACTIVE" || status === "SUSPENDED" || status === "TRIAL"
+        ? { where: { status } }
+        : {}),
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      include: { settings: true },
+      ...cursorPageArgs(page),
+    });
+    const { data: studios, pagination } = cursorPageResult(rows, page);
+    const pageIds = studios.map((s) => s.id);
 
     // Owner emails in one query.
     const ownerIds = studios
@@ -438,10 +538,12 @@ export class PlatformService extends Connection {
     // Per-studio member + booking counts (unscoped groupBy under superAdmin).
     const userCounts = await this.user.groupBy({
       by: ["studioId"],
+      where: { studioId: { in: pageIds } },
       _count: { _all: true },
     });
     const apptCounts = await this.appointment.groupBy({
       by: ["studioId"],
+      where: { studioId: { in: pageIds } },
       _count: { _all: true },
     });
     const countBy = (
@@ -462,13 +564,16 @@ export class PlatformService extends Connection {
       to: now,
     };
     const [allPay, monthPay] = await Promise.all([
-      this.customerPaymentsByStudio(),
-      this.customerPaymentsByStudio(thisMonth),
+      this.earnings.customerPaymentsByStudio(),
+      this.earnings.customerPaymentsByStudio(thisMonth),
     ]);
-    const earned = await this.platformEarningsByStudio(studios, allPay.total);
+    const earned = await this.earnings.platformEarningsByStudio(
+      studios,
+      allPay.total,
+    );
     const r2 = (n: number | undefined) => Math.round((n ?? 0) * 100) / 100;
 
-    return studios.map((s) => ({
+    const data = studios.map((s) => ({
       id: s.id,
       name: s.name,
       slug: s.slug,
@@ -491,394 +596,173 @@ export class PlatformService extends Connection {
       settings: s.settings,
       createdAt: s.createdAt,
     }));
+    return { data, pagination };
   }
 
-  // Paid GMV per studio (booking payments + product orders), rounded to 2dp.
-  /**
-   * Money customers paid each studio (booking payments + paid product orders),
-   * after refunds, optionally within [from, to] by payment date.
-   */
-  private async customerPaymentsByStudio(range?: { from: Date; to: Date }) {
-    const paidAt = range ? { gte: range.from, lte: range.to } : undefined;
-    const [payments, orders] = await Promise.all([
-      this.payment.findMany({
-        where: {
-          status: { in: ["PAID", "PARTIALLY_REFUNDED", "REFUNDED"] },
-          ...(paidAt ? { paidAt } : {}),
-        },
-        select: { studioId: true, amount: true, refundedAmount: true },
-      }),
-      this.order.findMany({
-        where: {
-          status: { in: ["PAID", "FULFILLED"] },
-          ...(paidAt
-            ? { OR: [{ paidAt }, { paidAt: null, createdAt: paidAt }] }
-            : {}),
-        },
-        select: { studioId: true, total: true, refundedAmount: true },
-      }),
-    ]);
-    const bookings = new Map<string, number>();
-    const products = new Map<string, number>();
-    for (const p of payments) {
-      if (p.studioId)
-        bookings.set(
-          p.studioId,
-          (bookings.get(p.studioId) ?? 0) + p.amount - (p.refundedAmount ?? 0),
-        );
-    }
-    for (const o of orders) {
-      if (o.studioId)
-        products.set(
-          o.studioId,
-          (products.get(o.studioId) ?? 0) + o.total - (o.refundedAmount ?? 0),
-        );
-    }
-    const total = new Map<string, number>();
-    for (const [k, v] of [...bookings, ...products])
-      total.set(k, (total.get(k) ?? 0) + v);
-    return { total, bookings, products };
-  }
+  // ---- Earnings (lives in platform/platformEarningsService) ------------
 
-  /**
-   * What each studio paid the platform: its signup setup/activation fee,
-   * applied renewals and plan changes, and (pay-as-you-earn studios) the
-   * commission share of its customer payments. The commission is an estimate
-   * from the studio's rate: Paystack splits it at payment time.
-   */
-  private async platformEarningsByStudio(
-    studios: { id: string; billingMode: string; platformFeePercent: number }[],
-    customerTotals: Map<string, number>,
-    range?: { from: Date; to: Date },
+  public listEarnings(
+    ...args: Parameters<PlatformEarningsService["listEarnings"]>
   ) {
-    const within = range ? { gte: range.from, lte: range.to } : undefined;
-    const [signups, charges] = await Promise.all([
-      this.studioSignup.findMany({
-        where: {
-          status: "PROVISIONED",
-          studioId: { not: null },
-          amountCharged: { gt: 0 },
-          ...(within ? { updatedAt: within } : {}),
-        },
-        select: { studioId: true, amountCharged: true },
-      }),
-      this.studioBillingCharge.findMany({
-        where: { status: "APPLIED", ...(within ? { appliedAt: within } : {}) },
-        select: { studioId: true, amount: true },
-      }),
-    ]);
-    const setupFees = new Map<string, number>();
-    const renewals = new Map<string, number>();
-    const commissions = new Map<string, number>();
-    for (const x of signups) {
-      if (x.studioId)
-        setupFees.set(
-          x.studioId,
-          (setupFees.get(x.studioId) ?? 0) + (x.amountCharged ?? 0),
-        );
-    }
-    for (const c of charges)
-      renewals.set(c.studioId, (renewals.get(c.studioId) ?? 0) + c.amount);
-    for (const st of studios) {
-      if (st.billingMode === "REVENUE_SHARE" && st.platformFeePercent > 0) {
-        commissions.set(
-          st.id,
-          ((customerTotals.get(st.id) ?? 0) * st.platformFeePercent) / 100,
-        );
-      }
-    }
-    const total = new Map<string, number>();
-    for (const [k, v] of [...setupFees, ...renewals, ...commissions])
-      total.set(k, (total.get(k) ?? 0) + v);
-    return { total, setupFees, renewals, commissions };
+    return this.earnings.listEarnings(...args);
+  }
+
+  public platformEarningEntries(
+    ...args: Parameters<PlatformEarningsService["platformEarningEntries"]>
+  ) {
+    return this.earnings.platformEarningEntries(...args);
   }
 
   /**
-   * Every payment the platform has earned, one row each, newest first: signup
-   * setup/activation fees, applied renewals and plan changes, and (estimated)
-   * commission per pay-as-you-earn studio per month. This is where "Your
-   * earnings" comes from, row by row.
+   * The public directory of businesses on Zuri: every active studio and store,
+   * with what customers need to choose one. Optional search over name, area
+   * and services, and a filter for studios or stores.
    */
-  public async platformEarningEntries(
-    opts: {
-      studioId?: string | undefined;
-      from?: Date | undefined;
-      to?: Date | undefined;
-    } = {},
-  ) {
-    const within =
-      opts.from || opts.to
-        ? {
-            ...(opts.from ? { gte: opts.from } : {}),
-            ...(opts.to ? { lte: opts.to } : {}),
-          }
-        : undefined;
-    const studioFilter = opts.studioId ? { studioId: opts.studioId } : {};
-    const [studios, signups, charges] = await Promise.all([
-      this.studio.findMany({
-        where: opts.studioId ? { id: opts.studioId } : {},
-        select: {
-          id: true,
-          name: true,
-          slug: true,
-          billingMode: true,
-          platformFeePercent: true,
+  public async getDirectory(q: unknown, kind: unknown, page: CursorPage) {
+    const studios = await this.studio.findMany({
+      where: { status: "ACTIVE" },
+      select: {
+        id: true,
+        name: true,
+        slug: true,
+        shopCategory: true,
+        shopCategories: true,
+        settings: { select: { booking: true, commerce: true } },
+        branding: { select: { logoUrl: true } },
+        content: {
+          select: { heroImageUrl: true, aboutText: true, studioTypes: true },
         },
-      }),
-      this.studioSignup.findMany({
-        where: {
-          status: "PROVISIONED",
-          studioId: opts.studioId ? opts.studioId : { not: null },
-          amountCharged: { gt: 0 },
-          ...(within ? { updatedAt: within } : {}),
-        },
-        select: {
-          id: true,
-          studioId: true,
-          reference: true,
-          plan: true,
-          cadence: true,
-          billingMode: true,
-          amountCharged: true,
-          coverageMonths: true,
-          updatedAt: true,
-        },
-      }),
-      this.studioBillingCharge.findMany({
-        where: {
-          status: "APPLIED",
-          ...studioFilter,
-          ...(within ? { appliedAt: within } : {}),
-        },
-        select: {
-          id: true,
-          studioId: true,
-          reference: true,
-          kind: true,
-          plan: true,
-          cadence: true,
-          amount: true,
-          appliedAt: true,
-          createdAt: true,
-        },
-      }),
-    ]);
-    const studioBy = new Map(studios.map((st) => [st.id, st]));
-    const planLabel = (plan: string, cadence: string) =>
-      `${plan === "PREMIUM" ? "Premium" : "Standard"} ${cadence === "YEARLY" ? "yearly" : "monthly"}`;
-
-    type Entry = {
-      id: string;
-      date: Date;
-      studio: { id: string; name: string; slug: string } | null;
-      purpose:
-        | "SETUP_FEE"
-        | "ACTIVATION_FEE"
-        | "RENEWAL"
-        | "PLAN_CHANGE"
-        | "COMMISSION";
-      description: string;
-      amount: number;
-      reference: string | null;
-      plan: string | null;
-      cadence: string | null;
-      estimated: boolean;
-      detail: Record<string, string | number | null>;
-    };
-    const entries: Entry[] = [];
-    const studioRef = (id: string | null) => {
-      const st = id ? studioBy.get(id) : undefined;
-      return st ? { id: st.id, name: st.name, slug: st.slug } : null;
-    };
-
-    for (const x of signups) {
-      const sub = x.billingMode === "SUBSCRIPTION";
-      entries.push({
-        id: `signup:${x.id}`,
-        date: x.updatedAt,
-        studio: studioRef(x.studioId),
-        purpose: sub ? "SETUP_FEE" : "ACTIVATION_FEE",
-        description: sub
-          ? `Setup fee at signup · ${planLabel(x.plan, x.cadence)}${x.coverageMonths ? ` · covers ${x.coverageMonths} months` : ""}`
-          : `Activation fee at signup · ${x.plan === "PREMIUM" ? "Premium" : "Standard"} pay as you earn`,
-        amount: x.amountCharged ?? 0,
-        reference: x.reference,
-        plan: x.plan,
-        cadence: sub ? x.cadence : null,
-        estimated: false,
-        detail: { coverageMonths: x.coverageMonths ?? null },
-      });
-    }
-    for (const c of charges) {
-      entries.push({
-        id: `charge:${c.id}`,
-        date: c.appliedAt ?? c.createdAt,
-        studio: studioRef(c.studioId),
-        purpose: c.kind === "RENEWAL" ? "RENEWAL" : "PLAN_CHANGE",
-        description:
-          c.kind === "RENEWAL"
-            ? `Renewal · ${planLabel(c.plan, c.cadence)}`
-            : `Plan change to ${planLabel(c.plan, c.cadence)}`,
-        amount: c.amount,
-        reference: c.reference,
-        plan: c.plan,
-        cadence: c.cadence,
-        estimated: false,
-        detail: {},
-      });
-    }
-
-    // Commission: Paystack splits it at payment time, so it's estimated from
-    // each pay-as-you-earn studio's rate and its customer payments, per month.
-    const shared = studios.filter(
-      (st) => st.billingMode === "REVENUE_SHARE" && st.platformFeePercent > 0,
-    );
-    if (shared.length) {
-      const ids = shared.map((st) => st.id);
-      const paidAt = within;
-      const [payments, orders] = await Promise.all([
-        this.payment.findMany({
-          where: {
-            studioId: { in: ids },
-            status: { in: ["PAID", "PARTIALLY_REFUNDED", "REFUNDED"] },
-            paidAt: paidAt ?? { not: null },
-          },
-          select: {
-            studioId: true,
-            amount: true,
-            refundedAmount: true,
-            paidAt: true,
-          },
-        }),
-        this.order.findMany({
-          where: {
-            studioId: { in: ids },
-            status: { in: ["PAID", "FULFILLED"] },
-            ...(paidAt
-              ? { OR: [{ paidAt }, { paidAt: null, createdAt: paidAt }] }
-              : {}),
-          },
-          select: {
-            studioId: true,
-            total: true,
-            refundedAmount: true,
-            paidAt: true,
-            createdAt: true,
-          },
-        }),
-      ]);
-      const buckets = new Map<
-        string,
-        { studioId: string; month: Date; sales: number }
-      >();
-      const add = (studioId: string | null, when: Date | null, v: number) => {
-        if (!studioId || !when) return;
-        const month = new Date(when.getFullYear(), when.getMonth(), 1);
-        const key = `${studioId}:${month.toISOString()}`;
-        const b = buckets.get(key) ?? { studioId, month, sales: 0 };
-        b.sales += v;
-        buckets.set(key, b);
-      };
-      for (const p of payments)
-        add(p.studioId, p.paidAt, p.amount - (p.refundedAmount ?? 0));
-      for (const o of orders)
-        add(
-          o.studioId,
-          o.paidAt ?? o.createdAt,
-          o.total - (o.refundedAmount ?? 0),
-        );
-      for (const b of buckets.values()) {
-        const st = studioBy.get(b.studioId)!;
-        const amount =
-          Math.round(((b.sales * st.platformFeePercent) / 100) * 100) / 100;
-        if (amount <= 0) continue;
-        const monthLabel = b.month.toLocaleDateString("en-GB", {
-          month: "long",
-          year: "numeric",
-        });
-        const lastDay = new Date(
-          b.month.getFullYear(),
-          b.month.getMonth() + 1,
-          0,
-          23,
-          59,
-          59,
-        );
-        entries.push({
-          id: `commission:${b.studioId}:${b.month.toISOString().slice(0, 7)}`,
-          date: lastDay > new Date() ? new Date() : lastDay,
-          studio: studioRef(b.studioId),
-          purpose: "COMMISSION",
-          description: `Commission ${st.platformFeePercent}% on customer payments · ${monthLabel}`,
-          amount,
-          reference: null,
-          plan: null,
-          cadence: null,
-          estimated: true,
-          detail: {
-            month: monthLabel,
-            customerPayments: Math.round(b.sales * 100) / 100,
-            ratePercent: st.platformFeePercent,
-          },
-        });
-      }
-    }
-
-    entries.sort((a, b) => b.date.getTime() - a.date.getTime());
-    return entries;
-  }
-
-  /** The earnings rows, paged, with totals by purpose and by studio. */
-  public async listEarnings(q: {
-    studioId?: string | undefined;
-    purpose?: string | undefined;
-    from?: Date | undefined;
-    to?: Date | undefined;
-    page?: number | undefined;
-    pageSize?: number | undefined;
-  }) {
-    const all = await this.platformEarningEntries({
-      studioId: q.studioId,
-      from: q.from,
-      to: q.to,
+      },
+      orderBy: { createdAt: "asc" },
     });
-    const rows = q.purpose ? all.filter((e) => e.purpose === q.purpose) : all;
-    const pageSize = Math.min(Math.max(Number(q.pageSize) || 20, 1), 100);
-    const page = Math.max(Number(q.page) || 1, 1);
-    const r2 = (n: number) => Math.round(n * 100) / 100;
-
-    const byPurpose: Record<string, number> = {};
-    const byStudio = new Map<
-      string,
-      { studio: Entry["studio"]; amount: number; payments: number }
-    >();
-    type Entry = (typeof rows)[number];
-    for (const e of rows) {
-      byPurpose[e.purpose] = r2((byPurpose[e.purpose] ?? 0) + e.amount);
-      const key = e.studio?.id ?? "unknown";
-      const cur = byStudio.get(key) ?? {
-        studio: e.studio,
-        amount: 0,
-        payments: 0,
-      };
-      cur.amount = r2(cur.amount + e.amount);
-      cur.payments += 1;
-      byStudio.set(key, cur);
-    }
+    const ids = studios.map((s) => s.id);
+    const [contacts, services, ratings, images, categories] = await Promise.all(
+      [
+        this.contactInfo.findMany({
+          where: { studioId: { in: ids } },
+          select: { studioId: true, address: true },
+        }),
+        this.service.findMany({
+          where: { studioId: { in: ids }, active: true },
+          select: { studioId: true, name: true, popular: true },
+        }),
+        this.review.groupBy({
+          by: ["studioId"],
+          where: { studioId: { in: ids }, approved: true },
+          _avg: { rating: true },
+          _count: { _all: true },
+        }),
+        // A photo for businesses without a hero image: their newest product or gallery shot.
+        this.product.findMany({
+          where: {
+            studioId: { in: ids },
+            active: true,
+            imageUrl: { not: null },
+          },
+          select: { studioId: true, imageUrl: true },
+          orderBy: { createdAt: "desc" },
+        }),
+        // A shop's tags are its product categories.
+        this.productCategory.findMany({
+          where: { studioId: { in: ids }, active: true },
+          select: { studioId: true, name: true },
+          orderBy: { order: "asc" },
+        }),
+      ],
+    );
+    const s3 = new S3BucketService();
+    // Searches start at 3 characters; shorter is treated as no search.
+    const raw =
+      typeof q === "string" ? q.trim().toLowerCase().slice(0, 80) : "";
+    const query = raw.length >= 3 ? raw : "";
+    const data = studios
+      .map((st) => {
+        const booking = st.settings?.booking !== false;
+        const own = services.filter((x) => x.studioId === st.id);
+        const top = booking
+          ? [...own]
+              .sort((a, b) => Number(b.popular) - Number(a.popular))
+              .slice(0, 3)
+              .map((x) => x.name)
+          : categories
+              .filter((c) => c.studioId === st.id)
+              .slice(0, 3)
+              .map((c) => c.name);
+        const rating = ratings.find((r) => r.studioId === st.id);
+        const photo =
+          st.content?.heroImageUrl ??
+          images.find((i) => i.studioId === st.id)?.imageUrl ??
+          null;
+        return {
+          name: st.name,
+          slug: st.slug,
+          kind: booking ? ("studio" as const) : ("store" as const),
+          shopCategory: st.shopCategory,
+          shopCategories: st.shopCategories,
+          area: contacts.find((c) => c.studioId === st.id)?.address ?? null,
+          about: st.content?.aboutText?.slice(0, 160) ?? null,
+          logoUrl: s3.deliveryUrl(st.branding?.logoUrl ?? null),
+          photoUrl: s3.deliveryUrl(photo),
+          topServices: top,
+          rating: rating?._avg.rating ?? null,
+          reviews: rating?._count._all ?? 0,
+          searchText: [
+            st.name,
+            contacts.find((c) => c.studioId === st.id)?.address ?? "",
+            ...own.map((x) => x.name),
+            ...categories
+              .filter((c) => c.studioId === st.id)
+              .map((c) => c.name),
+            st.shopCategory ?? "",
+            ...st.shopCategories,
+            ...(st.content?.studioTypes ?? []).map((t) => t.replace(/-/g, " ")),
+          ]
+            .join(" ")
+            .toLowerCase(),
+        };
+      })
+      .filter((d) =>
+        kind === "studio" || kind === "store" ? d.kind === kind : true,
+      )
+      .filter(
+        (d) =>
+          !query || query.split(/\s+/).every((w) => d.searchText.includes(w)),
+      )
+      .map(({ searchText: _searchText, ...rest }) => rest);
+    // Paged after the search: the cursor is the offset into the results.
+    const offset = Math.max(0, Number(page.cursor ?? 0) || 0);
+    const slice = data.slice(offset, offset + page.limit);
+    const hasMore = offset + page.limit < data.length;
     return {
-      message: "Earnings",
-      data: rows.slice((page - 1) * pageSize, page * pageSize),
-      summary: {
-        total: r2(rows.reduce((t, e) => t + e.amount, 0)),
-        byPurpose,
-        byStudio: [...byStudio.values()].sort((a, b) => b.amount - a.amount),
-      },
+      message: "Directory",
+      data: slice,
       pagination: {
-        page,
-        pageSize,
-        total: rows.length,
-        pages: Math.max(1, Math.ceil(rows.length / pageSize)),
+        limit: page.limit,
+        hasMore,
+        nextCursor: hasMore ? String(offset + page.limit) : null,
+        total: data.length,
       },
+    };
+  }
+
+  /**
+   * Public figures for the platform's landing page (shown as they are).
+   */
+  public async getPublicStats() {
+    const [studios, bookings, customers, orders] = await Promise.all([
+      this.studio.count({ where: { status: "ACTIVE" } }),
+      this.appointment.count({
+        where: { status: { in: ["CONFIRMED", "COMPLETED"] } },
+      }),
+      this.user.count({ where: { role: "CUSTOMER" } }),
+      // Shop orders customers paid for (and those already handed over).
+      this.order.count({ where: { status: { in: [...PAID_ORDER_STATUSES] } } }),
+    ]);
+    return {
+      studiosLive: studios,
+      bookingsMade: bookings,
+      customers,
+      ordersPlaced: orders,
     };
   }
 
@@ -916,14 +800,14 @@ export class PlatformService extends Connection {
     ]);
 
     const [allPay, nowPay, prevPay] = await Promise.all([
-      this.customerPaymentsByStudio(),
-      this.customerPaymentsByStudio(thisMonth),
-      this.customerPaymentsByStudio(lastMonth),
+      this.earnings.customerPaymentsByStudio(),
+      this.earnings.customerPaymentsByStudio(thisMonth),
+      this.earnings.customerPaymentsByStudio(lastMonth),
     ]);
     const [allEarn, nowEarn, prevEarn] = await Promise.all([
-      this.platformEarningsByStudio(studios, allPay.total),
-      this.platformEarningsByStudio(studios, nowPay.total, thisMonth),
-      this.platformEarningsByStudio(studios, prevPay.total, lastMonth),
+      this.earnings.platformEarningsByStudio(studios, allPay.total),
+      this.earnings.platformEarningsByStudio(studios, nowPay.total, thisMonth),
+      this.earnings.platformEarningsByStudio(studios, prevPay.total, lastMonth),
     ]);
 
     const sum = (m: Map<string, number>) => {
@@ -996,13 +880,19 @@ export class PlatformService extends Connection {
         })
       : null;
 
-    const [userCount, appointmentCount, serviceCount, orderCount] =
-      await Promise.all([
-        this.user.count({ where: { studioId: id } }),
-        this.appointment.count({ where: { studioId: id } }),
-        this.service.count({ where: { studioId: id } }),
-        this.order.count({ where: { studioId: id } }),
-      ]);
+    const [
+      userCount,
+      appointmentCount,
+      serviceCount,
+      orderCount,
+      productCount,
+    ] = await Promise.all([
+      this.user.count({ where: { studioId: id } }),
+      this.appointment.count({ where: { studioId: id } }),
+      this.service.count({ where: { studioId: id } }),
+      this.order.count({ where: { studioId: id } }),
+      this.product.count({ where: { studioId: id } }),
+    ]);
 
     // Plan, period and what this studio has paid the platform.
     const [signup, earnings] = await Promise.all([
@@ -1012,11 +902,12 @@ export class PlatformService extends Connection {
         select: {
           reference: true,
           amountCharged: true,
+          setupFeeCharged: true,
           coverageMonths: true,
           updatedAt: true,
         },
       }),
-      this.platformEarningEntries({ studioId: id }),
+      this.earnings.platformEarningEntries({ studioId: id }),
     ]);
     const subscription = studio.billingMode === "SUBSCRIPTION";
     const end = studio.currentPeriodEnd;
@@ -1044,11 +935,25 @@ export class PlatformService extends Connection {
         ? {
             reference: signup.reference,
             amount: signup.amountCharged ?? 0,
+            setupFee: signup.setupFeeCharged,
             coverageMonths: signup.coverageMonths,
             date: signup.updatedAt,
           }
         : null,
       lastPayment,
+      // What this customer pays per period now, after its own terms.
+      yourPrice: studioPriceFor(
+        studio,
+        studio.plan as Plan,
+        studio.billingCadence as "MONTHLY" | "YEARLY",
+        await loadBillingConfig(),
+      ),
+      terms: {
+        customPriceMonthly: studio.customPriceMonthly,
+        discountPercent: studio.billingDiscountPercent,
+        discountEndsAt: studio.billingDiscountEndsAt,
+        note: studio.billingNote,
+      },
       totalPaid:
         Math.round(earnings.reduce((t, e) => t + e.amount, 0) * 100) / 100,
       payments: earnings,
@@ -1057,7 +962,13 @@ export class PlatformService extends Connection {
     return {
       ...studio,
       owner,
-      counts: { userCount, appointmentCount, serviceCount, orderCount },
+      counts: {
+        userCount,
+        appointmentCount,
+        serviceCount,
+        orderCount,
+        productCount,
+      },
       billing,
     };
   }
@@ -1145,6 +1056,12 @@ export class PlatformService extends Connection {
         plan: input.plan,
         ...(input.cadence ? { billingCadence: input.cadence } : {}),
         ...(input.billingMode ? { billingMode: input.billingMode } : {}),
+        ...(input.shopCategory ? { shopCategory: input.shopCategory } : {}),
+        ...(input.shopCategories?.length
+          ? { shopCategories: input.shopCategories }
+          : input.shopCategory
+            ? { shopCategories: [input.shopCategory] }
+            : {}),
         ...(input.platformFeePercent !== undefined
           ? { platformFeePercent: input.platformFeePercent }
           : {}),
@@ -1159,6 +1076,15 @@ export class PlatformService extends Connection {
           ? { currentPeriodEnd: sub.currentPeriodEnd }
           : {}),
         ...(customDomain ? { customDomain } : {}),
+        ...(input.welcomeDiscount && input.welcomeDiscount.percent > 0
+          ? {
+              billingDiscountPercent: input.welcomeDiscount.percent,
+              billingDiscountEndsAt: addMonths(
+                new Date(),
+                input.welcomeDiscount.months,
+              ),
+            }
+          : {}),
       },
     });
 
@@ -1166,6 +1092,7 @@ export class PlatformService extends Connection {
       data: {
         email: input.ownerEmail,
         password: input.ownerPasswordHash,
+        ...(input.ownerEmailVerified ? { emailVerifiedAt: new Date() } : {}),
         role: "ADMIN",
         studioId: studio.id,
       },
@@ -1200,6 +1127,12 @@ export class PlatformService extends Connection {
         studioId: studio.id,
         heroHeadline: input.name,
         showTestimonials: true,
+        ...(input.studioTypes?.length
+          ? {
+              studioType: input.studioTypes[0]!,
+              studioTypes: input.studioTypes,
+            }
+          : {}),
       },
     });
 
@@ -1307,10 +1240,14 @@ export class PlatformService extends Connection {
           select: { email: true },
         });
         if (owner?.email) {
-          const { subject, html } = studioAccountSuspended(platformBrand, {
-            studioName: studio.name,
-            supportEmail: env.senderEmail,
-          });
+          const { subject, html } = studioAccountSuspended(
+            platformBrandForPlan(studio.plan),
+            {
+              studioName: studio.name,
+              supportEmail: env.platformEmail,
+              reactivationFee: (await this.getBillingConfig()).reactivationFee,
+            },
+          );
           await this.notifications.send({
             template: NotificationTemplate.STUDIO_ACCOUNT_SUSPENDED,
             to: owner.email,
@@ -1390,6 +1327,7 @@ export class PlatformService extends Connection {
         ([k, v]) =>
           typeof v === "boolean" &&
           [
+            "booking",
             "commerce",
             "loyalty",
             "referrals",
