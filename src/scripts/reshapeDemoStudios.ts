@@ -2,10 +2,11 @@
  * One-off: tidy the demo studios.
  *
  *   1. HARD-DELETE the "nailed-by-zara" studio and all of its data.
- *   2. Rename "els" to "Zuri Salon" and "trendlux" to "Zuri Store" (names only:
- *      the web addresses stay, so els.<domain> and the landing page's live
- *      example keep working).
- *   3. With SOURCE_DATABASE_URL set, copy the look of "els" and "trendlux"
+ *   2. Rename "els" to "Zuri Salon" and "trendlux" to "Zuri Store", and move
+ *      their web addresses to zuri-salon.<domain> and zuri-store.<domain>.
+ *      The old addresses stop working, and the landing page's "live example"
+ *      address (the platform setting) is moved along with "els".
+ *   3. With SOURCE_DATABASE_URL set, copy the look of the two studios
  *      (branding, page content, template, kind of business) FROM that
  *      database INTO this one. Only studios that already exist here are
  *      updated; nothing is created. Services, products, photos in the
@@ -37,10 +38,15 @@ const confirmHost = process.argv
   ?.split("=")[1];
 
 const DELETE_SLUG = "nailed-by-zara";
-const RENAMES: Record<string, string> = {
-  els: "Zuri Salon",
-  trendlux: "Zuri Store",
-};
+const RENAMES = [
+  { from: "els", slug: "zuri-salon", name: "Zuri Salon" },
+  { from: "trendlux", slug: "zuri-store", name: "Zuri Store" },
+];
+// The studio under either its old or its new address, so a second run is fine.
+const findBySlugs = (
+  db: Pick<PrismaClient, "studio">,
+  r: { from: string; slug: string },
+) => db.studio.findFirst({ where: { slug: { in: [r.slug, r.from] } } });
 
 const hostOf = (url: string | undefined) => {
   try {
@@ -114,30 +120,47 @@ const omit = <T extends Record<string, unknown>>(row: T) => {
     }
   }
 
-  // 2. Rename.
-  for (const [slug, name] of Object.entries(RENAMES)) {
-    const studio = await raw.studio.findUnique({ where: { slug } });
+  // 2. Rename (name and web address).
+  for (const r of RENAMES) {
+    const studio = await findBySlugs(raw, r);
     if (!studio) {
-      console.log(`\n[rename] "${slug}" not found here: skipped.`);
+      console.log(`\n[rename] "${r.from}" not found here: skipped.`);
       continue;
     }
-    console.log(`\n[rename] ${slug}: "${studio.name}" -> "${name}"`);
+    const clash = await raw.studio.findFirst({
+      where: { slug: r.slug, NOT: { id: studio.id } },
+    });
+    if (clash)
+      throw new Error(`"${r.slug}" already belongs to another studio.`);
+    console.log(
+      `\n[rename] "${studio.name}" (${studio.slug}) -> "${r.name}" (${r.slug})`,
+    );
     if (apply) {
-      await raw.studio.update({ where: { id: studio.id }, data: { name } });
+      await raw.studio.update({
+        where: { id: studio.id },
+        data: { name: r.name, slug: r.slug },
+      });
       const { forgetStudioSlug } = await import("../tenant/studioResolver");
-      forgetStudioSlug(slug);
+      forgetStudioSlug(studio.slug);
+      forgetStudioSlug(r.slug);
+      // The landing page's "live example" points at a studio by address.
+      await raw.platformConfig.updateMany({
+        where: { demoStudioSlug: r.from },
+        data: { demoStudioSlug: r.slug },
+      });
     }
   }
 
   // 3. Copy the looks.
   if (sourceUrl) {
     const source = new PrismaClient({ datasourceUrl: sourceUrl } as never);
-    for (const slug of Object.keys(RENAMES)) {
-      const from = await source.studio.findUnique({
-        where: { slug },
+    for (const r of RENAMES) {
+      const slug = r.slug;
+      const from = await source.studio.findFirst({
+        where: { slug: { in: [r.slug, r.from] } },
         include: { branding: true, content: true },
       });
-      const to = await raw.studio.findUnique({ where: { slug } });
+      const to = await findBySlugs(raw, r);
       if (!from) {
         console.log(`\n[looks] "${slug}" not found in the source: skipped.`);
         continue;
