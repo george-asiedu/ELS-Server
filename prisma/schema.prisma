@@ -620,7 +620,7 @@ model PlatformConfig {
   setupFeeMonthsYearly         Int   @default(3)
 
   // Plan prices (GHS). Null = the built-in default (the PLAN_* env value,
-  // else 150 / 1500 / 350 / 3500), so existing pricing holds until edited.
+  // else Standard 200, Premium 300, Storefront 250; yearly is 10x), so existing pricing holds until edited.
   priceStandardMonthly           Float?
   priceStandardYearly            Float?
   pricePremiumMonthly            Float?

@@ -208,11 +208,11 @@ export const env = {
     // are no longer read: a yearly price is always 10x the monthly one (see
     // YEARLY_MONTHS_CHARGED in platform/platformService).
     prices: {
-      STANDARD_MONTHLY: Number(process.env.PLAN_STANDARD_MONTHLY) || 150,
-      STANDARD_YEARLY: Number(process.env.PLAN_STANDARD_YEARLY) || 1500,
-      PREMIUM_MONTHLY: Number(process.env.PLAN_PREMIUM_MONTHLY) || 350,
-      STOREFRONT_MONTHLY: Number(process.env.PLAN_STOREFRONT_MONTHLY) || 200,
-      PREMIUM_YEARLY: Number(process.env.PLAN_PREMIUM_YEARLY) || 3500,
+      STANDARD_MONTHLY: Number(process.env.PLAN_STANDARD_MONTHLY) || 200,
+      STANDARD_YEARLY: Number(process.env.PLAN_STANDARD_YEARLY) || 2000,
+      PREMIUM_MONTHLY: Number(process.env.PLAN_PREMIUM_MONTHLY) || 300,
+      STOREFRONT_MONTHLY: Number(process.env.PLAN_STOREFRONT_MONTHLY) || 250,
+      PREMIUM_YEARLY: Number(process.env.PLAN_PREMIUM_YEARLY) || 3000,
     },
   },
 };
