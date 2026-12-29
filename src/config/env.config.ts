@@ -67,7 +67,7 @@ export const env = {
   // emails, "paid to" on receipts, and where platform alerts fall back to.
   // Separate from senderEmail so the From address can stay as it is.
   platformEmail:
-    (process.env.PLATFORM_EMAIL as string)?.trim() || "zuristudios53@gmail.com",
+    (process.env.PLATFORM_EMAIL as string)?.trim() || "zuriinfinity@gmail.com",
   // Plunk transactional email (replaces SendGrid). apiUrl is overridable in case
   // the account is on a different Plunk host.
   //
@@ -167,7 +167,7 @@ export const env = {
     publicKey: (process.env.VAPID_PUBLIC_KEY as string) || "",
     privateKey: (process.env.VAPID_PRIVATE_KEY as string) || "",
     subject:
-      (process.env.VAPID_SUBJECT as string) || "mailto:zuristudios53@gmail.com",
+      (process.env.VAPID_SUBJECT as string) || "mailto:zuriinfinity@gmail.com",
   },
   // Studio slug used when a request carries no studio hint (subdomain/header).
   // Apex host of the platform, e.g. "app.example.com"; its subdomains are
